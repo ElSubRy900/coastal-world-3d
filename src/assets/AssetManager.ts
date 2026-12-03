@@ -19,11 +19,25 @@ export class AssetManager {
   private readonly maxAniso: number;
 
   private readonly wetSurfaces: WetSurfaceEntry[] = [];
+  private readonly textureCache = new Map<
+    string,
+    { tex: THREE.Texture; loaded: boolean; listeners: ((t: THREE.Texture) => void)[] }
+  >();
+  private readonly fallbackTexCache = new Map<string, THREE.Texture>();
+  private readonly awningMatCache = new Map<number, THREE.MeshStandardMaterial>();
+  private lastWetness = -1;
+  private lastNightFactor = -1;
+
+  public readonly foliageWindUniforms = {
+    uTime: { value: 0 },
+    uWind: { value: 0.2 },
+  };
+
   public readonly windowMaterials: THREE.MeshStandardMaterial[] = [];
   public readonly shopWindowMaterials: THREE.MeshStandardMaterial[] = [];
   public readonly lampBulbMaterial: THREE.MeshStandardMaterial;
   public readonly porchSconceMaterial: THREE.MeshStandardMaterial;
-  public readonly lampHaloMaterial: THREE.SpriteMaterial;
+  public readonly lampHaloMaterial: THREE.MeshBasicMaterial;
   public readonly lampPoolMaterial: THREE.MeshBasicMaterial;
 
   public readonly materials: {
@@ -67,7 +81,7 @@ export class AssetManager {
   public readonly shorelineFoamTexture: THREE.Texture;
 
   constructor(renderer: THREE.WebGLRenderer) {
-    this.maxAniso = Math.min(8, renderer.capabilities.getMaxAnisotropy());
+    this.maxAniso = Math.min(4, renderer.capabilities.getMaxAnisotropy());
 
     // Procedural fallback + real waternormals.jpg upgrade
     this.waterNormalsTexture = this.createProceduralWaterNormalMap();
@@ -98,17 +112,19 @@ export class AssetManager {
       metalness: 0.1,
     });
 
-    this.lampHaloMaterial = new THREE.SpriteMaterial({
-      map: this.createRadialGlowTexture('#ffd08a', '#ff9d3b'),
+    const glowTex = this.createRadialGlowTexture('#ffd08a', '#ff9d3b');
+    this.lampHaloMaterial = new THREE.MeshBasicMaterial({
+      map: glowTex,
       color: 0xffcb80,
       transparent: true,
       opacity: 0.0,
       blending: THREE.AdditiveBlending,
       depthWrite: false,
+      side: THREE.DoubleSide,
     });
 
     this.lampPoolMaterial = new THREE.MeshBasicMaterial({
-      map: this.createRadialGlowTexture('#ffca7a', '#ff9838'),
+      map: glowTex,
       color: 0xffc97d,
       transparent: true,
       opacity: 0.0,
@@ -118,11 +134,11 @@ export class AssetManager {
       polygonOffsetFactor: -2,
     });
 
-    // Window interior variants (different warm interior brightness/hues for organic realism)
+    // Window interior variants (2 warm residential tones + 1 storefront tone to minimize draw calls)
     const windowInteriorTex = this.createWindowInteriorTexture(false);
     const shopInteriorTex = this.createWindowInteriorTexture(true);
 
-    const windowTints = [0xffc478, 0xffd79c, 0xffb265, 0xffe4b5];
+    const windowTints = [0xffc478, 0xffd99e];
     for (const tint of windowTints) {
       const mat = new THREE.MeshStandardMaterial({
         color: 0x1f3040,
@@ -132,25 +148,22 @@ export class AssetManager {
         emissiveIntensity: 0.0,
         roughness: 0.12,
         metalness: 0.75,
-        envMapIntensity: 1.5,
+        envMapIntensity: 1.4,
       });
       this.windowMaterials.push(mat);
     }
 
-    const shopTints = [0xffcf8b, 0xffe0ad];
-    for (const tint of shopTints) {
-      const mat = new THREE.MeshStandardMaterial({
-        color: 0x263849,
-        map: shopInteriorTex,
-        emissive: tint,
-        emissiveMap: shopInteriorTex,
-        emissiveIntensity: 0.04,
-        roughness: 0.09,
-        metalness: 0.68,
-        envMapIntensity: 1.6,
-      });
-      this.shopWindowMaterials.push(mat);
-    }
+    const shopMat = new THREE.MeshStandardMaterial({
+      color: 0x263849,
+      map: shopInteriorTex,
+      emissive: 0xffd28e,
+      emissiveMap: shopInteriorTex,
+      emissiveIntensity: 0.04,
+      roughness: 0.09,
+      metalness: 0.68,
+      envMapIntensity: 1.5,
+    });
+    this.shopWindowMaterials.push(shopMat);
 
     // Build real + fallback PBR material library
     const asphalt = this.createPBRMaterial({
@@ -179,31 +192,9 @@ export class AssetManager {
     });
     this.registerWetSurface(sidewalk, 0.82, 0.20, 0.76, 0.8, 1.65);
 
-    const curb = this.createPBRMaterial({
-      baseColor: 0xbabec2,
-      roughness: 0.8,
-      metalness: 0.03,
-      repeat: [8, 2],
-      fallbackStyle: 'concrete',
-      colorUrl: './assets/textures/concrete_color.png',
-      normalUrl: './assets/textures/concrete_normal.jpg',
-      roughnessUrl: './assets/textures/concrete_roughness.jpg',
-      normalScale: 0.55,
-    });
-    this.registerWetSurface(curb, 0.8, 0.22, 0.75, 0.8, 1.55);
-
-    const driveway = this.createPBRMaterial({
-      baseColor: 0xb5b8bc,
-      roughness: 0.84,
-      metalness: 0.03,
-      repeat: [3, 4],
-      fallbackStyle: 'concrete',
-      colorUrl: './assets/textures/concrete_color.png',
-      normalUrl: './assets/textures/concrete_normal.jpg',
-      roughnessUrl: './assets/textures/concrete_roughness.jpg',
-      normalScale: 0.6,
-    });
-    this.registerWetSurface(driveway, 0.84, 0.21, 0.74, 0.8, 1.6);
+    // Share concrete material across curb & driveway to reduce merged draw calls & texture memory
+    const curb = sidewalk;
+    const driveway = sidewalk;
 
     const boardwalkWood = this.createPBRMaterial({
       baseColor: 0xb99878,
@@ -218,18 +209,7 @@ export class AssetManager {
     });
     this.registerWetSurface(boardwalkWood, 0.74, 0.23, 0.72, 0.85, 1.7);
 
-    const pierWood = this.createPBRMaterial({
-      baseColor: 0xa6896d,
-      roughness: 0.78,
-      metalness: 0.04,
-      repeat: [4, 14],
-      fallbackStyle: 'wood',
-      colorUrl: './assets/textures/wood_color.jpg',
-      bumpUrl: './assets/textures/wood_bump.jpg',
-      roughnessUrl: './assets/textures/wood_roughness.jpg',
-      bumpScale: 0.04,
-    });
-    this.registerWetSurface(pierWood, 0.78, 0.25, 0.70, 0.85, 1.65);
+    const pierWood = boardwalkWood;
 
     const plazaStone = this.createPBRMaterial({
       baseColor: 0xd8d2c7,
@@ -420,24 +400,57 @@ export class AssetManager {
     });
 
     const foliageTex = this.createFoliageClusterTexture();
-    const foliagePine = new THREE.MeshStandardMaterial({
-      color: 0x3b6344,
-      map: foliageTex,
-      roughness: 0.82,
-      metalness: 0.02,
-    });
-    const foliageCypress = new THREE.MeshStandardMaterial({
-      color: 0x2f543b,
-      map: foliageTex,
-      roughness: 0.84,
-      metalness: 0.02,
-    });
-    const foliageOlive = new THREE.MeshStandardMaterial({
-      color: 0x5d7854,
-      map: foliageTex,
-      roughness: 0.8,
-      metalness: 0.02,
-    });
+    const attachWindSway = (mat: THREE.MeshStandardMaterial, swayScale: number) => {
+      mat.onBeforeCompile = (shader) => {
+        shader.uniforms.uWindTime = this.foliageWindUniforms.uTime;
+        shader.uniforms.uWindStrength = this.foliageWindUniforms.uWind;
+        shader.vertexShader =
+          `uniform float uWindTime;\nuniform float uWindStrength;\n` + shader.vertexShader;
+        shader.vertexShader = shader.vertexShader.replace(
+          '#include <begin_vertex>',
+          `#include <begin_vertex>
+          float swayH = max(0.0, transformed.y);
+          #ifdef USE_INSTANCING
+            float windPhase = instanceMatrix[3][0] * 0.37 + instanceMatrix[3][2] * 0.29;
+          #else
+            float windPhase = 0.0;
+          #endif
+          float windAmp = (0.018 + uWindStrength * 0.085) * ${swayScale.toFixed(2)} * swayH;
+          transformed.x += sin(uWindTime * (1.45 + uWindStrength * 1.4) + windPhase) * windAmp;
+          transformed.z += cos(uWindTime * (1.15 + uWindStrength * 1.1) + windPhase * 1.3) * windAmp * 0.7;
+          `
+        );
+      };
+      return mat;
+    };
+
+    const foliagePine = attachWindSway(
+      new THREE.MeshStandardMaterial({
+        color: 0x3b6344,
+        map: foliageTex,
+        roughness: 0.82,
+        metalness: 0.02,
+      }),
+      0.85
+    );
+    const foliageCypress = attachWindSway(
+      new THREE.MeshStandardMaterial({
+        color: 0x2f543b,
+        map: foliageTex,
+        roughness: 0.84,
+        metalness: 0.02,
+      }),
+      1.2
+    );
+    const foliageOlive = attachWindSway(
+      new THREE.MeshStandardMaterial({
+        color: 0x5d7854,
+        map: foliageTex,
+        roughness: 0.8,
+        metalness: 0.02,
+      }),
+      0.85
+    );
     const hedgeLeaf = new THREE.MeshStandardMaterial({
       color: 0x3e6b3f,
       map: foliageTex,
@@ -487,11 +500,47 @@ export class AssetManager {
     };
   }
 
+  public getAwningMaterial(colorHex: number): THREE.MeshStandardMaterial {
+    // Quantize awning palette into 4 shared coastal tones so awnings merge cleanly into 4 draw calls
+    const palette = [0x2b5c78, 0x944034, 0x2e6b56, 0xc27d38];
+    let best = palette[0];
+    let bestDiff = Infinity;
+    const r0 = (colorHex >> 16) & 0xff;
+    const g0 = (colorHex >> 8) & 0xff;
+    const b0 = colorHex & 0xff;
+    for (const p of palette) {
+      const dr = ((p >> 16) & 0xff) - r0;
+      const dg = ((p >> 8) & 0xff) - g0;
+      const db = (p & 0xff) - b0;
+      const d = dr * dr + dg * dg + db * db;
+      if (d < bestDiff) {
+        bestDiff = d;
+        best = p;
+      }
+    }
+    let mat = this.awningMatCache.get(best);
+    if (!mat) {
+      mat = new THREE.MeshStandardMaterial({
+        color: best,
+        roughness: 0.78,
+        metalness: 0.02,
+      });
+      this.awningMatCache.set(best, mat);
+    }
+    return mat;
+  }
+
+  public updateFoliageWind(dt: number, windStrength: number): void {
+    this.foliageWindUniforms.uTime.value += dt;
+    this.foliageWindUniforms.uWind.value = windStrength;
+  }
+
   public loadEnvironmentHDRI(
     renderer: THREE.WebGLRenderer,
     scene: THREE.Scene
   ): Promise<THREE.Texture | null> {
     return new Promise((resolve) => {
+      // PMREMGenerator runs strictly ONCE at startup (never inside the render loop)
       const pmrem = new THREE.PMREMGenerator(renderer);
       pmrem.compileEquirectangularShader();
 
@@ -508,7 +557,6 @@ export class AssetManager {
         },
         undefined,
         () => {
-          // Procedural sky environment fallback
           const fallbackScene = new THREE.Scene();
           const hemi = new THREE.HemisphereLight(0x9ec9eb, 0x6b6052, 2.2);
           fallbackScene.add(hemi);
@@ -535,7 +583,11 @@ export class AssetManager {
 
   public setWetness(wetness: number): void {
     const w = THREE.MathUtils.clamp(wetness, 0, 1);
-    for (const entry of this.wetSurfaces) {
+    if (Math.abs(w - this.lastWetness) < 0.002) return;
+    this.lastWetness = w;
+
+    for (let i = 0; i < this.wetSurfaces.length; i++) {
+      const entry = this.wetSurfaces[i];
       entry.material.roughness = THREE.MathUtils.lerp(entry.dryRoughness, entry.wetRoughness, w);
       entry.material.envMapIntensity = THREE.MathUtils.lerp(
         entry.dryEnvIntensity,
@@ -549,19 +601,22 @@ export class AssetManager {
 
   public setNightFactor(nightFactor: number): void {
     const n = THREE.MathUtils.clamp(nightFactor, 0, 1);
+    if (Math.abs(n - this.lastNightFactor) < 0.002) return;
+    this.lastNightFactor = n;
+
     // Smooth warm night activation above HDR bloom threshold
     const windowGlow = Math.pow(n, 1.12);
-    this.windowMaterials.forEach((mat, idx) => {
-      const variance = 0.8 + (idx % 3) * 0.24;
-      mat.emissiveIntensity = windowGlow * 3.1 * variance;
-    });
-    this.shopWindowMaterials.forEach((mat, idx) => {
-      mat.emissiveIntensity = 0.08 + windowGlow * (3.4 + idx * 0.35);
-    });
+    for (let i = 0; i < this.windowMaterials.length; i++) {
+      const variance = 0.82 + i * 0.24;
+      this.windowMaterials[i].emissiveIntensity = windowGlow * 3.1 * variance;
+    }
+    for (let i = 0; i < this.shopWindowMaterials.length; i++) {
+      this.shopWindowMaterials[i].emissiveIntensity = 0.08 + windowGlow * 3.5;
+    }
 
     this.lampBulbMaterial.emissiveIntensity = 0.08 + n * 6.4;
     this.porchSconceMaterial.emissiveIntensity = 0.06 + n * 4.5;
-    this.lampHaloMaterial.opacity = n * 0.75;
+    this.lampHaloMaterial.opacity = n * 0.72;
     this.lampPoolMaterial.opacity = n * 0.34;
   }
 
@@ -584,6 +639,48 @@ export class AssetManager {
     });
   }
 
+  private getOrLoadTexture(
+    url: string,
+    isSRGB: boolean,
+    repeatVec: THREE.Vector2,
+    onReady: (tex: THREE.Texture) => void
+  ): void {
+    const key = `${url}|${isSRGB ? 1 : 0}|${repeatVec.x}x${repeatVec.y}`;
+    const existing = this.textureCache.get(key);
+    if (existing) {
+      if (existing.loaded) {
+        onReady(existing.tex);
+      } else {
+        existing.listeners.push(onReady);
+      }
+      return;
+    }
+
+    const entry: { tex: THREE.Texture; loaded: boolean; listeners: ((t: THREE.Texture) => void)[] } = {
+      tex: null as unknown as THREE.Texture,
+      loaded: false,
+      listeners: [onReady],
+    };
+
+    const tex = this.texLoader.load(
+      url,
+      (loaded) => {
+        this.configureRepeatingTexture(loaded, isSRGB, repeatVec);
+        entry.loaded = true;
+        for (const fn of entry.listeners) {
+          fn(loaded);
+        }
+        entry.listeners.length = 0;
+      },
+      undefined,
+      () => {
+        entry.listeners.length = 0;
+      }
+    );
+    entry.tex = tex;
+    this.textureCache.set(key, entry);
+  }
+
   private createPBRMaterial(opts: {
     baseColor: number;
     roughness: number;
@@ -598,7 +695,12 @@ export class AssetManager {
     bumpScale?: number;
   }): THREE.MeshStandardMaterial {
     const repeatVec = new THREE.Vector2(opts.repeat[0], opts.repeat[1]);
-    const fallbackAlbedo = this.createProceduralSurfaceTexture(opts.fallbackStyle, repeatVec);
+    const fallbackKey = `${opts.fallbackStyle}|${repeatVec.x}x${repeatVec.y}`;
+    let fallbackAlbedo = this.fallbackTexCache.get(fallbackKey);
+    if (!fallbackAlbedo) {
+      fallbackAlbedo = this.createProceduralSurfaceTexture(opts.fallbackStyle, repeatVec);
+      this.fallbackTexCache.set(fallbackKey, fallbackAlbedo);
+    }
 
     const mat = new THREE.MeshStandardMaterial({
       color: opts.baseColor,
@@ -609,60 +711,34 @@ export class AssetManager {
     });
 
     if (opts.colorUrl) {
-      this.texLoader.load(
-        opts.colorUrl,
-        (tex) => {
-          this.configureRepeatingTexture(tex, true, repeatVec);
-          mat.map = tex;
-          mat.needsUpdate = true;
-        },
-        undefined,
-        () => {
-          // Keep procedural fallback seamlessly
-        }
-      );
+      this.getOrLoadTexture(opts.colorUrl, true, repeatVec, (tex) => {
+        mat.map = tex;
+        mat.needsUpdate = true;
+      });
     }
 
     if (opts.normalUrl) {
-      this.texLoader.load(
-        opts.normalUrl,
-        (tex) => {
-          this.configureRepeatingTexture(tex, false, repeatVec);
-          mat.normalMap = tex;
-          const s = opts.normalScale ?? 0.8;
-          mat.normalScale.set(s, s);
-          mat.needsUpdate = true;
-        },
-        undefined,
-        () => {}
-      );
+      this.getOrLoadTexture(opts.normalUrl, false, repeatVec, (tex) => {
+        mat.normalMap = tex;
+        const s = opts.normalScale ?? 0.8;
+        mat.normalScale.set(s, s);
+        mat.needsUpdate = true;
+      });
     }
 
     if (opts.bumpUrl) {
-      this.texLoader.load(
-        opts.bumpUrl,
-        (tex) => {
-          this.configureRepeatingTexture(tex, false, repeatVec);
-          mat.bumpMap = tex;
-          mat.bumpScale = opts.bumpScale ?? 0.03;
-          mat.needsUpdate = true;
-        },
-        undefined,
-        () => {}
-      );
+      this.getOrLoadTexture(opts.bumpUrl, false, repeatVec, (tex) => {
+        mat.bumpMap = tex;
+        mat.bumpScale = opts.bumpScale ?? 0.03;
+        mat.needsUpdate = true;
+      });
     }
 
     if (opts.roughnessUrl) {
-      this.texLoader.load(
-        opts.roughnessUrl,
-        (tex) => {
-          this.configureRepeatingTexture(tex, false, repeatVec);
-          mat.roughnessMap = tex;
-          mat.needsUpdate = true;
-        },
-        undefined,
-        () => {}
-      );
+      this.getOrLoadTexture(opts.roughnessUrl, false, repeatVec, (tex) => {
+        mat.roughnessMap = tex;
+        mat.needsUpdate = true;
+      });
     }
 
     return mat;

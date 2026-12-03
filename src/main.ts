@@ -2,7 +2,6 @@ import * as THREE from 'three';
 import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
 import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
-import { SMAAPass } from 'three/addons/postprocessing/SMAAPass.js';
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 
 import type { GameSettings, QualityPreset } from './types';
@@ -14,16 +13,24 @@ import { WeatherDayNightSystem } from './weather/WeatherDayNightSystem';
 import { AmbientAudio } from './audio/AmbientAudio';
 import { InputAndUI } from './ui/InputAndUI';
 
+function detectDefaultQuality(): QualityPreset {
+  const isTouchMobile =
+    (typeof window !== 'undefined' &&
+      window.matchMedia &&
+      window.matchMedia('(pointer: coarse)').matches) ||
+    (typeof navigator !== 'undefined' && navigator.maxTouchPoints > 0);
+  return isTouchMobile ? 'medium' : 'high';
+}
+
 class CoastalWorldApp {
   private readonly container: HTMLElement;
   private readonly renderer: THREE.WebGLRenderer;
   private readonly scene: THREE.Scene;
   private readonly camera: THREE.PerspectiveCamera;
 
-  private composer!: EffectComposer;
-  private bloomPass!: UnrealBloomPass;
-  private smaaPass: SMAAPass | null = null;
-  private useComposer = true;
+  private composer: EffectComposer | null = null;
+  private bloomPass: UnrealBloomPass | null = null;
+  private useComposer = false;
 
   private readonly assets: AssetManager;
   private readonly environment: CoastalEnvironment;
@@ -37,9 +44,9 @@ class CoastalWorldApp {
     cameraMode: 'third',
     weatherMode: 'auto',
     autoTime: true,
-    timeOfDay: 16.75, // Warm golden-hour coastal afternoon on initial load
+    timeOfDay: 16.75,
     cycleSpeed: 1.0,
-    quality: 'high',
+    quality: detectDefaultQuality(),
     soundEnabled: true,
   };
 
@@ -48,9 +55,9 @@ class CoastalWorldApp {
   constructor() {
     this.container = document.getElementById('app') as HTMLElement;
 
-    // 1. Physically Based WebGLRenderer with ACESFilmicToneMapping, SRGBColorSpace & PCFSoftShadowMap
+    // 1. Hardware-MSAA WebGLRenderer with ACESFilmicToneMapping & SRGBColorSpace
     this.renderer = new THREE.WebGLRenderer({
-      antialias: false,
+      antialias: true,
       powerPreference: 'high-performance',
       stencil: false,
     });
@@ -66,15 +73,15 @@ class CoastalWorldApp {
     this.scene.background = new THREE.Color(0x0c1824);
 
     const { width, height } = this.getViewportSize();
-    this.camera = new THREE.PerspectiveCamera(62, width / Math.max(1, height), 0.12, 5200);
+    this.camera = new THREE.PerspectiveCamera(62, width / Math.max(1, height), 0.14, 5000);
 
-    // 3. PBR Assets, HDRI Environment & Walkable Coastal World + Octree
+    // 3. PBR Assets, Single Startup HDRI Environment & Batched/Instanced Coastal World
     this.assets = new AssetManager(this.renderer);
     this.assets.loadEnvironmentHDRI(this.renderer, this.scene);
 
     this.environment = new CoastalEnvironment(this.scene, this.assets);
 
-    // 4. Player Avatar & Octree/Capsule Controller (1st-Person, 3rd-Person, 360° Orbit)
+    // 4. Player Avatar & Zero-GC Octree/Capsule Controller
     this.avatar = new PlayerAvatar(this.scene, this.assets, 0);
     this.player = new PlayerController(
       this.camera,
@@ -88,10 +95,10 @@ class CoastalWorldApp {
       this.audio.triggerThunder(distNorm);
     });
 
-    // 6. Post-Processing Pipeline (RenderPass + subtle UnrealBloomPass + Anti-Aliasing + OutputPass)
-    this.setupPostProcessing(this.settings.quality);
+    // 6. Apply initial mobile-optimized Quality Preset (Medium on touch, High on desktop)
+    this.applyQualityPreset(this.settings.quality);
 
-    // 7. Minimalist Glassmorphic UI & Galaxy Z Fold 5 Multi-Touch Input
+    // 7. Minimalist Glassmorphic UI (Bottom-Left Analog Joystick + Top-Right Settings Gear)
     this.ui = new InputAndUI(this.container, this.settings, {
       onLookDelta: (dx, dy) => this.player.applyLookDelta(dx, dy),
       onZoomDelta: (delta) => this.player.applyZoomDelta(delta),
@@ -138,12 +145,14 @@ class CoastalWorldApp {
   }
 
   private getMaxDprForQuality(quality: QualityPreset): number {
-    if (quality === 'low') return 1.15;
-    if (quality === 'high') return 1.75;
-    return 2.0; // Strictly capped at <= 2 per Galaxy Z Fold 5 optimization requirement
+    // Aggressive mobile DPR caps — never render at 3x native DPR!
+    if (quality === 'low') return 0.85;
+    if (quality === 'medium') return 1.15;
+    if (quality === 'high') return 1.4;
+    return 1.75;
   }
 
-  private setupPostProcessing(quality: QualityPreset): void {
+  private configureRenderPipeline(quality: QualityPreset): void {
     const { width, height } = this.getViewportSize();
     const dpr = Math.min(window.devicePixelRatio || 1, this.getMaxDprForQuality(quality));
     this.renderer.setPixelRatio(dpr);
@@ -151,11 +160,19 @@ class CoastalWorldApp {
 
     if (this.composer) {
       this.composer.dispose();
+      this.composer = null;
+      this.bloomPass = null;
     }
 
-    this.useComposer = quality !== 'low';
+    // Bypass EffectComposer & UnrealBloomPass on Low & Medium for crisp 60 FPS direct mobile rendering!
+    this.useComposer = quality === 'high' || quality === 'ultra';
+    if (!this.useComposer) {
+      return;
+    }
+
     const maxSamples = this.renderer.capabilities.maxSamples || 0;
-    const msaaSamples = quality === 'ultra' ? Math.min(4, maxSamples) : quality === 'high' ? Math.min(2, maxSamples) : 0;
+    const msaaSamples =
+      quality === 'ultra' ? Math.min(4, maxSamples) : Math.min(2, maxSamples);
 
     const rt = new THREE.WebGLRenderTarget(
       Math.max(1, Math.floor(width * dpr)),
@@ -173,22 +190,14 @@ class CoastalWorldApp {
     const renderPass = new RenderPass(this.scene, this.camera);
     this.composer.addPass(renderPass);
 
-    // Subtle physically motivated HDR bloom for sun speculars, warm streetlamps, glowing windows & lightning
+    // Half-resolution HDR UnrealBloomPass on High & Ultra for minimal fill-rate cost
     this.bloomPass = new UnrealBloomPass(
-      new THREE.Vector2(width, height),
-      quality === 'ultra' ? 0.34 : 0.28,
-      0.48,
+      new THREE.Vector2(Math.max(1, Math.floor(width * 0.5)), Math.max(1, Math.floor(height * 0.5))),
+      quality === 'ultra' ? 0.34 : 0.26,
+      0.46,
       1.35
     );
     this.composer.addPass(this.bloomPass);
-
-    // Add SMAA pass when hardware MSAA samples == 0 or on Ultra
-    if (msaaSamples === 0 || quality === 'ultra') {
-      this.smaaPass = new SMAAPass(width * dpr, height * dpr);
-      this.composer.addPass(this.smaaPass);
-    } else {
-      this.smaaPass = null;
-    }
 
     const outputPass = new OutputPass();
     this.composer.addPass(outputPass);
@@ -196,8 +205,10 @@ class CoastalWorldApp {
 
   private applyQualityPreset(quality: QualityPreset): void {
     this.settings.quality = quality;
+    this.renderer.shadowMap.enabled = quality !== 'low';
     this.weather.setQuality(quality);
-    this.setupPostProcessing(quality);
+    this.environment.setQuality(quality);
+    this.configureRenderPipeline(quality);
     this.handleViewportResize();
   }
 
@@ -221,7 +232,6 @@ class CoastalWorldApp {
     );
 
     this.camera.aspect = width / Math.max(1, height);
-    // Slightly wider horizontal comfort FOV on ultra-tall folded cover screen (aspect < 0.55)
     this.camera.fov = this.camera.aspect < 0.58 ? 70 : 62;
     this.camera.updateProjectionMatrix();
 
@@ -233,10 +243,10 @@ class CoastalWorldApp {
       this.composer.setSize(width, height);
     }
     if (this.bloomPass) {
-      this.bloomPass.resolution.set(width, height);
-    }
-    if (this.smaaPass) {
-      this.smaaPass.setSize(width * dpr, height * dpr);
+      this.bloomPass.resolution.set(
+        Math.max(1, Math.floor(width * 0.5)),
+        Math.max(1, Math.floor(height * 0.5))
+      );
     }
   }
 
@@ -250,17 +260,14 @@ class CoastalWorldApp {
   }
 
   public stepSimulation(dt: number, renderFrame = true): void {
-    // Advance continuous 24-hour solar/lunar clock (1 full 24h day = 12 real minutes at 1.0x speed)
     if (this.settings.autoTime) {
       const hoursPerSecond = (24.0 / 720.0) * this.settings.cycleSpeed;
       this.settings.timeOfDay = (this.settings.timeOfDay + dt * hoursPerSecond) % 24.0;
       this.ui.updateTimeReadout(this.settings.timeOfDay);
     }
 
-    // Update Player Octree Physics & Active Camera
     this.player.update(dt, this.ui.movementState);
 
-    // Update Atmospheric Sky, Sun/Moon, Clouds, Rain, Wetness & Lightning
     this.weather.update(
       dt,
       this.settings.timeOfDay,
@@ -269,7 +276,6 @@ class CoastalWorldApp {
       (label) => this.ui.setWeatherStatusBadge(label)
     );
 
-    // Update Ocean Water Waves, Shoreline Foam, Swaying Trees & Nearest Streetlamp PointLights
     this.environment.update(
       dt,
       this.player.footPosition,
@@ -277,10 +283,13 @@ class CoastalWorldApp {
       this.weather.windStrength,
       this.weather.sunDirection,
       this.weather.waterSunColor,
-      this.weather.deepWaterColor
+      this.weather.deepWaterColor,
+      this.weather.skyReflColor,
+      this.weather.horizonReflColor,
+      this.weather.fogColor,
+      this.weather.fogDensity
     );
 
-    // Update Web Audio API Ocean/Wind/Rain Soundscape
     this.audio.update(
       this.player.footPosition.z,
       this.weather.windStrength,
@@ -288,7 +297,7 @@ class CoastalWorldApp {
     );
 
     if (renderFrame) {
-      if (this.useComposer) {
+      if (this.useComposer && this.composer) {
         this.composer.render();
       } else {
         this.renderer.render(this.scene, this.camera);
@@ -305,6 +314,36 @@ class CoastalWorldApp {
       x: Number(this.player.footPosition.x.toFixed(2)),
       y: Number(this.player.footPosition.y.toFixed(2)),
       z: Number(this.player.footPosition.z.toFixed(2)),
+    };
+  }
+
+  public getRenderStats(): {
+    quality: QualityPreset;
+    calls: number;
+    triangles: number;
+    geometries: number;
+    textures: number;
+    dpr: number;
+    canvasW: number;
+    canvasH: number;
+    sceneMeshes: number;
+    useComposer: boolean;
+  } {
+    let sceneMeshes = 0;
+    this.scene.traverse((o) => {
+      if ((o as THREE.Mesh).isMesh) sceneMeshes++;
+    });
+    return {
+      quality: this.settings.quality,
+      calls: this.renderer.info.render.calls,
+      triangles: this.renderer.info.render.triangles,
+      geometries: this.renderer.info.memory.geometries,
+      textures: this.renderer.info.memory.textures,
+      dpr: this.renderer.getPixelRatio(),
+      canvasW: this.renderer.domElement.width,
+      canvasH: this.renderer.domElement.height,
+      sceneMeshes,
+      useComposer: this.useComposer,
     };
   }
 

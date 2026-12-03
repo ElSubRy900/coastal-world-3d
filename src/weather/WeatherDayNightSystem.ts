@@ -87,7 +87,11 @@ const AUTO_SEQUENCE: WeatherPreset[] = [
 export class WeatherDayNightSystem {
   public readonly sunDirection = new THREE.Vector3(0.3, 0.4, 0.85).normalize();
   public readonly waterSunColor = new THREE.Color(0xffd79e);
-  public readonly deepWaterColor = new THREE.Color(0x0b4c68);
+  public readonly deepWaterColor = new THREE.Color(0x094a68);
+  public readonly skyReflColor = new THREE.Color(0x6da6d8);
+  public readonly horizonReflColor = new THREE.Color(0xc5dced);
+  public readonly fogColor = new THREE.Color(0x8bbbe0);
+  public fogDensity = 0.0011;
 
   public nightFactor = 0;
   public windStrength = 0.18;
@@ -111,13 +115,14 @@ export class WeatherDayNightSystem {
   private readonly moonMesh: THREE.Mesh;
   private readonly moonMat: THREE.MeshBasicMaterial;
 
-  private readonly cloudGroup = new THREE.Group();
-  private readonly cloudSprites: { sprite: THREE.Sprite; baseX: number; baseZ: number; speed: number }[] = [];
+  private cloudInst!: THREE.InstancedMesh;
+  private cloudMat!: THREE.MeshBasicMaterial;
+  private cloudDriftX = 0;
 
   private rainSegments!: THREE.LineSegments;
   private rainMat!: THREE.LineBasicMaterial;
   private rainSeeds!: Float32Array;
-  private maxRainCount = 7000;
+  private maxRainCount = 3800;
 
   private readonly lightningBoltGroup = new THREE.Group();
   private lightningBoltMesh: THREE.LineSegments | null = null;
@@ -132,13 +137,36 @@ export class WeatherDayNightSystem {
   private autoTimer = 0;
   private autoIndex = 0;
   private livePollTimer = 0;
+  private lastSkyTime = -1;
+  private lastSkyTurbidity = -1;
 
-  // Reusable colors to avoid GC pressure
+  // Zero-GC reusable scratch vectors & colors (zero heap allocations inside render loop!)
+  private readonly tmpSunVec = new THREE.Vector3();
+  private readonly tmpMoonVec = new THREE.Vector3();
+  private readonly tmpSkySunVec = new THREE.Vector3();
+  private readonly tmpSunWarmth = new THREE.Color();
+  private readonly tmpCloudTint = new THREE.Color();
+  private readonly tmpFogColor = new THREE.Color();
+
   private readonly cDayFog = new THREE.Color(0x8bbbe0);
   private readonly cSunsetFog = new THREE.Color(0xd99672);
   private readonly cNightFog = new THREE.Color(0x0b1522);
   private readonly cStormFog = new THREE.Color(0x2a3644);
-  private readonly tmpFogColor = new THREE.Color();
+  private readonly cSunDay = new THREE.Color(0xfff4e2);
+  private readonly cSunSet = new THREE.Color(0xff944d);
+  private readonly cWaterStorm = new THREE.Color(0x1b303e);
+  private readonly cWaterNight = new THREE.Color(0x04111e);
+  private readonly cHemiSet = new THREE.Color(0xe09f78);
+  private readonly cHemiNight = new THREE.Color(0x1e324c);
+  private readonly cGroundNight = new THREE.Color(0x111824);
+  private readonly cCloudDay = new THREE.Color(0xf5f8fc);
+  private readonly cCloudSet = new THREE.Color(0xf2ad85);
+  private readonly cCloudStorm = new THREE.Color(0x4b5664);
+  private readonly cCloudNight = new THREE.Color(0x182230);
+  private readonly cSkyDayRefl = new THREE.Color(0x4b8ec9);
+  private readonly cSkySetRefl = new THREE.Color(0xd47d56);
+  private readonly cSkyNightRefl = new THREE.Color(0x0d1b2d);
+  private readonly cFlashFog = new THREE.Color(0x9ec0e6);
 
   constructor(
     scene: THREE.Scene,
@@ -152,31 +180,33 @@ export class WeatherDayNightSystem {
     // 1. Atmospheric Sky Shader
     this.sky = new Sky();
     this.sky.scale.setScalar(4500);
+    this.sky.matrixAutoUpdate = false;
+    this.sky.updateMatrix();
     scene.add(this.sky);
     const skyUniforms = this.sky.material.uniforms;
     skyUniforms['mieCoefficient'].value = 0.005;
     skyUniforms['mieDirectionalG'].value = 0.82;
 
     // 2. Exponential Atmospheric Fog
-    this.fog = new THREE.FogExp2(0xb8d3e8, 0.0012);
+    this.fog = new THREE.FogExp2(0x8bbbe0, 0.0011);
     scene.fog = this.fog;
 
-    // 3. Solar, Lunar, Hemisphere & Lightning Lights
-    this.hemiLight = new THREE.HemisphereLight(0x9ec8eb, 0x5c5346, 0.72);
+    // 3. Strictly ONE shadow-casting light (Sun DirectionalLight) with tight ±55m 1024x1024 frustum
+    this.hemiLight = new THREE.HemisphereLight(0x8dc2eb, 0x695e4f, 1.3);
     scene.add(this.hemiLight);
 
-    this.sunLight = new THREE.DirectionalLight(0xfff1dc, 2.6);
+    this.sunLight = new THREE.DirectionalLight(0xfff4e2, 4.8);
     this.sunLight.castShadow = true;
-    this.sunLight.shadow.mapSize.set(2048, 2048);
-    this.sunLight.shadow.camera.near = 2;
-    this.sunLight.shadow.camera.far = 220;
-    const d = 68;
+    this.sunLight.shadow.mapSize.set(1024, 1024);
+    this.sunLight.shadow.camera.near = 4;
+    this.sunLight.shadow.camera.far = 200;
+    const d = 55;
     this.sunLight.shadow.camera.left = -d;
     this.sunLight.shadow.camera.right = d;
     this.sunLight.shadow.camera.top = d;
     this.sunLight.shadow.camera.bottom = -d;
-    this.sunLight.shadow.bias = -0.00045;
-    this.sunLight.shadow.normalBias = 0.025;
+    this.sunLight.shadow.bias = -0.0005;
+    this.sunLight.shadow.normalBias = 0.03;
     scene.add(this.sunLight);
     scene.add(this.sunLight.target);
 
@@ -186,13 +216,15 @@ export class WeatherDayNightSystem {
     scene.add(this.moonLight.target);
 
     this.lightningLight = new THREE.DirectionalLight(0xdceeff, 0.0);
+    this.lightningLight.castShadow = false;
     this.lightningLight.position.set(25, 95, 130);
     scene.add(this.lightningLight);
 
-    // 4. Starry Night Sky Dome & 3D Moon
+    // 4. Starry Night Sky Dome & 3D Moon (hidden during daytime for 0 draw calls!)
     const { points, material } = this.createStarfield();
     this.starPoints = points;
     this.starMat = material;
+    this.starPoints.visible = false;
     scene.add(this.starPoints);
 
     this.moonMat = new THREE.MeshBasicMaterial({
@@ -201,15 +233,15 @@ export class WeatherDayNightSystem {
       opacity: 0,
       fog: false,
     });
-    this.moonMesh = new THREE.Mesh(new THREE.SphereGeometry(28, 20, 20), this.moonMat);
+    this.moonMesh = new THREE.Mesh(new THREE.SphereGeometry(28, 14, 14), this.moonMat);
+    this.moonMesh.visible = false;
     scene.add(this.moonMesh);
 
-    // 5. Drifting Atmospheric Clouds
-    this.buildCloudLayer();
-    scene.add(this.cloudGroup);
+    // 5. Drifting Atmospheric Cloud Layer (1 single InstancedMesh draw call!)
+    this.buildInstancedCloudLayer();
 
     // 6. GPU Wind-Slanted Rain Particle Streaks
-    this.buildRainSystem(7000);
+    this.buildRainSystem(3800);
 
     // 7. Procedural Branching 3D Lightning Bolts
     this.lightningBoltMat = new THREE.LineBasicMaterial({
@@ -218,26 +250,34 @@ export class WeatherDayNightSystem {
       opacity: 0,
       fog: false,
     });
+    this.lightningBoltGroup.visible = false;
     scene.add(this.lightningBoltGroup);
   }
 
   public setQuality(quality: QualityPreset): void {
     if (quality === 'low') {
       this.sunLight.castShadow = false;
-      this.rebuildRainCount(3200);
+      this.rebuildRainCount(1800);
+    } else if (quality === 'medium') {
+      this.sunLight.castShadow = true;
+      this.updateShadowMapSize(1024);
+      this.rebuildRainCount(3400);
     } else if (quality === 'high') {
       this.sunLight.castShadow = true;
-      this.sunLight.shadow.mapSize.set(2048, 2048);
-      this.sunLight.shadow.map?.dispose();
-      this.sunLight.shadow.map = null;
-      this.rebuildRainCount(7000);
+      this.updateShadowMapSize(1024);
+      this.rebuildRainCount(5200);
     } else {
       this.sunLight.castShadow = true;
-      this.sunLight.shadow.mapSize.set(3072, 3072);
-      this.sunLight.shadow.map?.dispose();
-      this.sunLight.shadow.map = null;
-      this.rebuildRainCount(11000);
+      this.updateShadowMapSize(1536);
+      this.rebuildRainCount(7500);
     }
+  }
+
+  private updateShadowMapSize(size: number): void {
+    if (this.sunLight.shadow.mapSize.x === size) return;
+    this.sunLight.shadow.mapSize.set(size, size);
+    this.sunLight.shadow.map?.dispose();
+    this.sunLight.shadow.map = null;
   }
 
   public setWeatherMode(mode: WeatherMode, onStatusUpdate?: (label: string) => void): void {
@@ -308,30 +348,33 @@ export class WeatherDayNightSystem {
     // Update wet roads/sidewalks roughness & reflections
     this.assets.setWetness(this.cur.wetness);
 
-    // 3. Solar & Lunar Orbital Mechanics over the Ocean (+Z is South)
-    // At 06:00 sunrise in East (+X), 12:00 high over Southern Sea (+Z), 18:00 sunset over West-Southwest Sea (-X/+Z)
+    // 3. Solar & Lunar Orbital Mechanics over the Ocean (+Z is South) — Zero-GC!
     const hourAngle = ((timeOfDay - 6.0) / 24.0) * Math.PI * 2;
-    const sunElev = Math.sin(hourAngle) * 1.08; // radians, max ~62°
+    const sunElev = Math.sin(hourAngle) * 1.08;
     const sunAzim = Math.cos(hourAngle);
 
     const sunY = Math.sin(sunElev);
     const horizR = Math.cos(sunElev);
-    // Arc over +Z (Southern ocean) so sunrise, midday, and sunset reflect across the water!
     const sunX = sunAzim * horizR;
     const sunZ = (0.52 + 0.48 * Math.max(0, Math.sin(hourAngle))) * horizR;
-    const sunVec = new THREE.Vector3(sunX, sunY, sunZ).normalize();
+    this.tmpSunVec.set(sunX, sunY, sunZ).normalize();
+    this.tmpMoonVec.set(-sunX * 0.85, Math.max(0.18, -sunY + 0.25), 0.72).normalize();
 
-    const moonVec = new THREE.Vector3(-sunX * 0.85, Math.max(0.18, -sunY + 0.25), 0.72).normalize();
-
-    // Update Three.js Sky uniforms
-    const skyUniforms = this.sky.material.uniforms;
-    skyUniforms['turbidity'].value = this.cur.turbidity;
-    skyUniforms['rayleigh'].value = this.cur.rayleigh;
-    // Clamp sky shader sun slightly above -0.06 so night horizon retains a realistic deep twilight navy
-    const skySunVec = sunVec.clone();
-    skySunVec.y = Math.max(-0.065, skySunVec.y);
-    skySunVec.normalize();
-    skyUniforms['sunPosition'].value.copy(skySunVec);
+    // Throttle Sky shader uniform updates (only write when time or turbidity noticeably shifts)
+    if (
+      Math.abs(timeOfDay - this.lastSkyTime) > 0.002 ||
+      Math.abs(this.cur.turbidity - this.lastSkyTurbidity) > 0.02
+    ) {
+      this.lastSkyTime = timeOfDay;
+      this.lastSkyTurbidity = this.cur.turbidity;
+      const skyUniforms = this.sky.material.uniforms;
+      skyUniforms['turbidity'].value = this.cur.turbidity;
+      skyUniforms['rayleigh'].value = this.cur.rayleigh;
+      this.tmpSkySunVec.copy(this.tmpSunVec);
+      this.tmpSkySunVec.y = Math.max(-0.065, this.tmpSkySunVec.y);
+      this.tmpSkySunVec.normalize();
+      skyUniforms['sunPosition'].value.copy(this.tmpSkySunVec);
+    }
 
     // Compute smooth day / dusk / night weights
     const dayFactor = THREE.MathUtils.smoothstep(sunY, -0.04, 0.22);
@@ -340,8 +383,6 @@ export class WeatherDayNightSystem {
       (1.0 - THREE.MathUtils.smoothstep(sunY, 0.08, 0.34));
     this.nightFactor = 1.0 - THREE.MathUtils.smoothstep(sunY, -0.09, 0.08);
 
-    // Activate automatic night streetlights & glowing building windows!
-    // Also turn on subtle warm interior/lamp glow during dark heavy thunderstorms!
     const stormDuskBoost = (1.0 - this.cur.sunDimming) * 0.42;
     const effectiveLampFactor = THREE.MathUtils.clamp(
       Math.max(this.nightFactor, stormDuskBoost > 0.32 ? 0.55 : 0),
@@ -350,63 +391,79 @@ export class WeatherDayNightSystem {
     );
     this.assets.setNightFactor(effectiveLampFactor);
 
-    // 4. Update Directional Sun, Moon & Hemisphere Lighting
+    // 4. Update Single Shadow-Casting Sun Light + Non-Shadow Moon & Hemisphere Lights
     const snapX = Math.round(playerPos.x * 0.5) * 2;
     const snapZ = Math.round(playerPos.z * 0.5) * 2;
     this.sunLight.target.position.set(snapX, playerPos.y, snapZ);
     this.sunLight.position
-      .copy(sunVec)
-      .multiplyScalar(110)
+      .copy(this.tmpSunVec)
+      .multiplyScalar(95)
       .add(this.sunLight.target.position);
 
-    const sunWarmth = new THREE.Color(0xfff4e2).lerp(new THREE.Color(0xff944d), sunsetFactor);
-    this.sunLight.color.copy(sunWarmth);
+    this.tmpSunWarmth.copy(this.cSunDay).lerp(this.cSunSet, sunsetFactor);
+    this.sunLight.color.copy(this.tmpSunWarmth);
     this.sunLight.intensity = dayFactor * 5.2 * this.cur.sunDimming;
 
     this.moonLight.target.position.set(snapX, playerPos.y, snapZ);
     this.moonLight.position
-      .copy(moonVec)
-      .multiplyScalar(100)
+      .copy(this.tmpMoonVec)
+      .multiplyScalar(95)
       .add(this.moonLight.target.position);
     this.moonLight.intensity = this.nightFactor * 1.15 * (0.4 + 0.6 * this.cur.sunDimming);
 
-    // Moon visual sphere & Starfield visibility (occluded naturally by clouds/fog)
+    // Starfield & Moon (hidden completely in daylight for 0 draw calls!)
     const clearSkyVis = Math.max(0, 1.0 - this.cur.cloudCover * 0.92);
-    this.starPoints.position.set(cameraPos.x, 0, cameraPos.z);
-    this.starPoints.rotation.y = timeOfDay * 0.04;
-    this.starMat.opacity = this.nightFactor * clearSkyVis * 0.95;
+    const showNightSky = this.nightFactor > 0.02;
+    this.starPoints.visible = showNightSky && clearSkyVis > 0.05;
+    if (this.starPoints.visible) {
+      this.starPoints.position.set(cameraPos.x, 0, cameraPos.z);
+      this.starPoints.rotation.y = timeOfDay * 0.04;
+      this.starMat.opacity = this.nightFactor * clearSkyVis * 0.95;
+    }
 
-    this.moonMesh.position
-      .copy(moonVec)
-      .multiplyScalar(1350)
-      .add(new THREE.Vector3(cameraPos.x, 0, cameraPos.z));
-    this.moonMat.opacity = this.nightFactor * Math.max(0.15, clearSkyVis);
+    this.moonMesh.visible = showNightSky;
+    if (showNightSky) {
+      this.moonMesh.position
+        .copy(this.tmpMoonVec)
+        .multiplyScalar(1350);
+      this.moonMesh.position.x += cameraPos.x;
+      this.moonMesh.position.z += cameraPos.z;
+      this.moonMat.opacity = this.nightFactor * Math.max(0.15, clearSkyVis);
+    }
 
-    // Water specular direction & tint (tracks sun by day, silver moon by night!)
+    // Water specular direction & tint + Lightweight Ocean sky/horizon reflection colors
     if (this.nightFactor > 0.65) {
-      this.sunDirection.copy(moonVec);
+      this.sunDirection.copy(this.tmpMoonVec);
       this.waterSunColor.setHex(0xa8cef0).multiplyScalar(0.85 * Math.max(0.25, clearSkyVis));
     } else {
-      this.sunDirection.copy(sunVec);
-      this.waterSunColor.copy(sunWarmth).multiplyScalar(0.55 + 0.65 * this.cur.sunDimming);
+      this.sunDirection.copy(this.tmpSunVec);
+      this.waterSunColor.copy(this.tmpSunWarmth).multiplyScalar(0.55 + 0.65 * this.cur.sunDimming);
     }
 
     this.deepWaterColor
       .setHex(0x094a68)
-      .lerp(new THREE.Color(0x1b303e), 1.0 - this.cur.sunDimming)
-      .lerp(new THREE.Color(0x04111e), this.nightFactor * 0.85);
+      .lerp(this.cWaterStorm, 1.0 - this.cur.sunDimming)
+      .lerp(this.cWaterNight, this.nightFactor * 0.85);
 
-    // Hemisphere ambient & HDRI environment intensity
+    this.skyReflColor
+      .copy(this.cSkyDayRefl)
+      .lerp(this.cSkySetRefl, sunsetFactor * 0.72)
+      .lerp(this.cStormFog, (1.0 - this.cur.sunDimming) * 0.75)
+      .lerp(this.cSkyNightRefl, this.nightFactor * 0.92);
+
+    // Hemisphere ambient & HDRI environment intensity (zero PMREM calls!)
     this.hemiLight.color
       .setHex(0x8dc2eb)
-      .lerp(new THREE.Color(0xe09f78), sunsetFactor * 0.65)
-      .lerp(new THREE.Color(0x1e324c), this.nightFactor);
+      .lerp(this.cHemiSet, sunsetFactor * 0.65)
+      .lerp(this.cHemiNight, this.nightFactor);
     this.hemiLight.groundColor
       .setHex(0x695e4f)
-      .lerp(new THREE.Color(0x111824), this.nightFactor);
-    this.hemiLight.intensity = THREE.MathUtils.lerp(0.62, 1.52, dayFactor) * (0.55 + 0.45 * this.cur.sunDimming);
+      .lerp(this.cGroundNight, this.nightFactor);
+    this.hemiLight.intensity =
+      THREE.MathUtils.lerp(0.62, 1.52, dayFactor) * (0.55 + 0.45 * this.cur.sunDimming);
 
-    this.scene.environmentIntensity = THREE.MathUtils.lerp(0.32, 1.22, dayFactor) * (0.45 + 0.55 * this.cur.sunDimming);
+    this.scene.environmentIntensity =
+      THREE.MathUtils.lerp(0.32, 1.22, dayFactor) * (0.45 + 0.55 * this.cur.sunDimming);
 
     // 5. Update Atmospheric Fog Color & Density
     this.tmpFogColor
@@ -416,23 +473,25 @@ export class WeatherDayNightSystem {
       .lerp(this.cNightFog, this.nightFactor * 0.9);
     this.fog.color.copy(this.tmpFogColor);
     this.fog.density = this.cur.fogDensity;
+    this.fogColor.copy(this.tmpFogColor);
+    this.fogDensity = this.cur.fogDensity;
+    this.horizonReflColor.copy(this.tmpFogColor);
 
-    // 6. Drift Cloud Layer
-    this.cloudGroup.position.set(cameraPos.x * 0.85, 0, cameraPos.z * 0.85);
-    const cloudAlphaBase = this.cur.cloudCover * 0.72;
-    const cloudTint = new THREE.Color(0xf5f8fc)
-      .lerp(new THREE.Color(0xf2ad85), sunsetFactor * 0.75)
-      .lerp(new THREE.Color(0x4b5664), (1.0 - this.cur.sunDimming) * 0.8)
-      .lerp(new THREE.Color(0x182230), this.nightFactor * 0.82);
-
-    for (const c of this.cloudSprites) {
-      c.baseX += dt * c.speed * (0.5 + this.cur.windStrength * 2.2);
-      if (c.baseX > 650) c.baseX = -650;
-      c.sprite.position.x = c.baseX;
-      const sm = c.sprite.material as THREE.SpriteMaterial;
-      sm.opacity = cloudAlphaBase;
-      sm.color.copy(cloudTint);
-    }
+    // 6. Drift Single-Draw-Call Instanced Cloud Layer
+    this.cloudDriftX = (this.cloudDriftX + dt * (2.6 + this.cur.windStrength * 6.5)) % 400;
+    this.cloudInst.position.set(
+      cameraPos.x * 0.85 + this.cloudDriftX - 200,
+      0,
+      cameraPos.z * 0.85
+    );
+    this.cloudMat.opacity = this.cur.cloudCover * 0.68;
+    this.tmpCloudTint
+      .copy(this.cCloudDay)
+      .lerp(this.cCloudSet, sunsetFactor * 0.75)
+      .lerp(this.cCloudStorm, (1.0 - this.cur.sunDimming) * 0.8)
+      .lerp(this.cCloudNight, this.nightFactor * 0.82);
+    this.cloudMat.color.copy(this.tmpCloudTint);
+    this.cloudInst.visible = this.cloudMat.opacity > 0.02;
 
     // 7. Update GPU Wind-Driven Rain Streaks around Camera
     this.updateRainParticles(dt, cameraPos);
@@ -442,7 +501,7 @@ export class WeatherDayNightSystem {
   }
 
   private createStarfield(): { points: THREE.Points; material: THREE.PointsMaterial } {
-    const count = 1600;
+    const count = 900;
     const positions = new Float32Array(count * 3);
     const colors = new Float32Array(count * 3);
     let seed = 1337;
@@ -451,25 +510,21 @@ export class WeatherDayNightSystem {
       return seed / 4294967296;
     };
 
+    const tmpC = new THREE.Color();
     for (let i = 0; i < count; i++) {
       const theta = rand() * Math.PI * 2;
-      const phi = Math.acos(0.06 + rand() * 0.94); // upper hemisphere above horizon
+      const phi = Math.acos(0.06 + rand() * 0.94);
       const r = 1550;
       positions[i * 3] = r * Math.sin(phi) * Math.cos(theta);
       positions[i * 3 + 1] = r * Math.cos(phi);
       positions[i * 3 + 2] = r * Math.sin(phi) * Math.sin(theta);
 
       const temp = rand();
-      const c =
-        temp < 0.25
-          ? new THREE.Color(0xcadfff)
-          : temp < 0.75
-            ? new THREE.Color(0xfafcff)
-            : new THREE.Color(0xffe6c7);
+      tmpC.setHex(temp < 0.25 ? 0xcadfff : temp < 0.75 ? 0xfafcff : 0xffe6c7);
       const b = 0.55 + rand() * 0.45;
-      colors[i * 3] = c.r * b;
-      colors[i * 3 + 1] = c.g * b;
-      colors[i * 3 + 2] = c.b * b;
+      colors[i * 3] = tmpC.r * b;
+      colors[i * 3 + 1] = tmpC.g * b;
+      colors[i * 3 + 2] = tmpC.b * b;
     }
 
     const geo = new THREE.BufferGeometry();
@@ -477,7 +532,7 @@ export class WeatherDayNightSystem {
     geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
 
     const material = new THREE.PointsMaterial({
-      size: 2.6,
+      size: 2.5,
       sizeAttenuation: false,
       vertexColors: true,
       transparent: true,
@@ -492,47 +547,61 @@ export class WeatherDayNightSystem {
     return { points, material };
   }
 
-  private buildCloudLayer(): void {
+  private buildInstancedCloudLayer(): void {
     let seed = 9001;
     const rand = () => {
       seed = (seed * 1664525 + 1013904223) >>> 0;
       return seed / 4294967296;
     };
 
-    for (let i = 0; i < 38; i++) {
-      const mat = new THREE.SpriteMaterial({
-        map: this.assets.cloudTexture,
-        transparent: true,
-        opacity: 0.1,
-        depthWrite: false,
-        fog: true,
-      });
-      const sprite = new THREE.Sprite(mat);
-      const bx = (rand() - 0.5) * 1200;
-      const bz = (rand() - 0.35) * 1100;
-      const by = 135 + rand() * 95;
-      const w = 160 + rand() * 220;
-      sprite.position.set(bx, by, bz);
-      sprite.scale.set(w, w * 0.42, 1);
-      this.cloudGroup.add(sprite);
-      this.cloudSprites.push({
-        sprite,
-        baseX: bx,
-        baseZ: bz,
-        speed: 3.2 + rand() * 4.5,
-      });
+    const count = 32;
+    const planeGeo = new THREE.PlaneGeometry(1, 1);
+    planeGeo.rotateX(Math.PI * 0.5); // Face downward toward coastal town & camera
+
+    this.cloudMat = new THREE.MeshBasicMaterial({
+      map: this.assets.cloudTexture,
+      transparent: true,
+      opacity: 0.12,
+      depthWrite: false,
+      fog: true,
+      side: THREE.DoubleSide,
+    });
+
+    this.cloudInst = new THREE.InstancedMesh(planeGeo, this.cloudMat, count);
+    this.cloudInst.frustumCulled = false;
+    this.cloudInst.castShadow = false;
+    this.cloudInst.receiveShadow = false;
+
+    const m = new THREE.Matrix4();
+    const pos = new THREE.Vector3();
+    const quat = new THREE.Quaternion();
+    const scale = new THREE.Vector3();
+    const up = new THREE.Vector3(0, 1, 0);
+
+    for (let i = 0; i < count; i++) {
+      const bx = (rand() - 0.5) * 1400;
+      const bz = (rand() - 0.35) * 1200;
+      const by = 145 + rand() * 85;
+      const w = 180 + rand() * 230;
+      pos.set(bx, by, bz);
+      quat.setFromAxisAngle(up, rand() * Math.PI * 2);
+      scale.set(w, 1, w * 0.65);
+      m.compose(pos, quat, scale);
+      this.cloudInst.setMatrixAt(i, m);
     }
+    this.cloudInst.instanceMatrix.needsUpdate = true;
+    this.scene.add(this.cloudInst);
   }
 
   private buildRainSystem(count: number): void {
     this.maxRainCount = count;
-    const positions = new Float32Array(count * 6); // 2 vertices per streak
-    this.rainSeeds = new Float32Array(count * 4); // x, y, z, speed
+    const positions = new Float32Array(count * 6);
+    this.rainSeeds = new Float32Array(count * 4);
 
     for (let i = 0; i < count; i++) {
-      this.rainSeeds[i * 4] = (Math.random() - 0.5) * 68;
-      this.rainSeeds[i * 4 + 1] = Math.random() * 34;
-      this.rainSeeds[i * 4 + 2] = (Math.random() - 0.5) * 68;
+      this.rainSeeds[i * 4] = (Math.random() - 0.5) * 64;
+      this.rainSeeds[i * 4 + 1] = Math.random() * 32;
+      this.rainSeeds[i * 4 + 2] = (Math.random() - 0.5) * 64;
       this.rainSeeds[i * 4 + 3] = 19.0 + Math.random() * 9.0;
     }
 
@@ -555,6 +624,7 @@ export class WeatherDayNightSystem {
 
     this.rainSegments = new THREE.LineSegments(geo, this.rainMat);
     this.rainSegments.frustumCulled = false;
+    this.rainSegments.visible = false;
     this.scene.add(this.rainSegments);
   }
 
@@ -578,33 +648,36 @@ export class WeatherDayNightSystem {
     const posAttr = this.rainSegments.geometry.attributes.position as THREE.BufferAttribute;
     const arr = posAttr.array as Float32Array;
     const activeDrops = Math.floor(this.maxRainCount * this.cur.rainIntensity);
+    const camX = cameraPos.x;
+    const camY = cameraPos.y;
+    const camZ = cameraPos.z;
 
     for (let i = 0; i < this.maxRainCount; i++) {
       const i6 = i * 6;
       if (i >= activeDrops) {
-        arr[i6] = arr[i6 + 3] = 0;
         arr[i6 + 1] = arr[i6 + 4] = -999;
-        arr[i6 + 2] = arr[i6 + 5] = 0;
         continue;
       }
 
       const i4 = i * 4;
       const fallSpeed = this.rainSeeds[i4 + 3];
-      this.rainSeeds[i4] += windX * dt;
-      this.rainSeeds[i4 + 1] -= fallSpeed * dt;
-      this.rainSeeds[i4 + 2] += windZ * dt;
+      let rx = this.rainSeeds[i4] + windX * dt;
+      let ry = this.rainSeeds[i4 + 1] - fallSpeed * dt;
+      let rz = this.rainSeeds[i4 + 2] + windZ * dt;
 
-      if (this.rainSeeds[i4 + 1] < -4) {
-        this.rainSeeds[i4 + 1] += 34;
-      }
-      if (this.rainSeeds[i4] > 34) this.rainSeeds[i4] -= 68;
-      if (this.rainSeeds[i4] < -34) this.rainSeeds[i4] += 68;
-      if (this.rainSeeds[i4 + 2] > 34) this.rainSeeds[i4 + 2] -= 68;
-      if (this.rainSeeds[i4 + 2] < -34) this.rainSeeds[i4 + 2] += 68;
+      if (ry < -4) ry += 32;
+      if (rx > 32) rx -= 64;
+      else if (rx < -32) rx += 64;
+      if (rz > 32) rz -= 64;
+      else if (rz < -32) rz += 64;
 
-      const wx = cameraPos.x + this.rainSeeds[i4];
-      const wy = cameraPos.y + this.rainSeeds[i4 + 1];
-      const wz = cameraPos.z + this.rainSeeds[i4 + 2];
+      this.rainSeeds[i4] = rx;
+      this.rainSeeds[i4 + 1] = ry;
+      this.rainSeeds[i4 + 2] = rz;
+
+      const wx = camX + rx;
+      const wy = camY + ry;
+      const wz = camZ + rz;
 
       arr[i6] = wx;
       arr[i6 + 1] = wy;
@@ -633,22 +706,25 @@ export class WeatherDayNightSystem {
 
     if (this.lightningFlashAge < 0.45) {
       this.lightningFlashAge += dt;
-      // Realistic double-pulse lightning flicker envelope
       const t = this.lightningFlashAge;
       const pulse1 = Math.exp(-t * 24.0);
       const pulse2 = t > 0.09 ? Math.exp(-(t - 0.09) * 28.0) * 0.78 : 0;
       const flash = Math.min(1, pulse1 + pulse2) * this.lightningFlashIntensity;
 
+      this.lightningBoltGroup.visible = true;
       this.lightningLight.intensity = flash * 7.5;
       this.lightningBoltMat.opacity = Math.min(1, flash * 1.25);
       this.hemiLight.intensity += flash * 2.2;
-      this.fog.color.lerp(new THREE.Color(0x9ec0e6), flash * 0.55);
+      this.fog.color.lerp(this.cFlashFog, flash * 0.55);
+      this.fogColor.copy(this.fog.color);
 
-      // Keep lightning shadow target near player
       this.lightningLight.target.position.set(cameraPos.x, 0, cameraPos.z);
     } else {
-      this.lightningLight.intensity = 0;
-      this.lightningBoltMat.opacity = 0;
+      if (this.lightningLight.intensity !== 0) this.lightningLight.intensity = 0;
+      if (this.lightningBoltGroup.visible) {
+        this.lightningBoltMat.opacity = 0;
+        this.lightningBoltGroup.visible = false;
+      }
     }
   }
 

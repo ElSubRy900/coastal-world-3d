@@ -24,100 +24,13 @@
   <body>
     <main id="app" aria-label="3D Coastal World Viewport"></main>
 
-    <!-- UI Element 1: Sleek Glassmorphic Bottom Movement Button Pad -->
-    <nav id="movement-pad" aria-label="Movement Controls">
-      <div class="dpad-grid">
-        <button
-          id="btn-forward"
-          class="move-btn move-up"
-          type="button"
-          aria-label="Move Forward"
-        >
-          <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
-            <path
-              d="M6.5 14.5L12 9l5.5 5.5"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="2.2"
-              stroke-linecap="round"
-              stroke-linejoin="round"
-            />
-          </svg>
-        </button>
-
-        <button
-          id="btn-left"
-          class="move-btn move-left"
-          type="button"
-          aria-label="Move Left"
-        >
-          <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
-            <path
-              d="M14.5 6.5L9 12l5.5 5.5"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="2.2"
-              stroke-linecap="round"
-              stroke-linejoin="round"
-            />
-          </svg>
-        </button>
-
-        <button
-          id="btn-sprint"
-          class="move-btn move-sprint"
-          type="button"
-          aria-label="Toggle Sprint"
-          aria-pressed="false"
-        >
-          <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
-            <path
-              d="M13 4L7 13h4.5l-1 7L17 11h-4.5L13 4z"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="2"
-              stroke-linejoin="round"
-            />
-          </svg>
-        </button>
-
-        <button
-          id="btn-right"
-          class="move-btn move-right"
-          type="button"
-          aria-label="Move Right"
-        >
-          <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
-            <path
-              d="M9.5 6.5L15 12l-5.5 5.5"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="2.2"
-              stroke-linecap="round"
-              stroke-linejoin="round"
-            />
-          </svg>
-        </button>
-
-        <button
-          id="btn-backward"
-          class="move-btn move-down"
-          type="button"
-          aria-label="Move Backward"
-        >
-          <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
-            <path
-              d="M6.5 9.5L12 15l5.5-5.5"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="2.2"
-              stroke-linecap="round"
-              stroke-linejoin="round"
-            />
-          </svg>
-        </button>
+    <!-- UI Element 1: Sleek Glassmorphic Bottom-Left 360° Analog Joystick -->
+    <div id="joystick-zone" role="region" aria-label="Movement Joystick">
+      <div id="joystick-base" class="joystick-base">
+        <div class="joystick-ring" aria-hidden="true"></div>
+        <div id="joystick-knob" class="joystick-knob" aria-hidden="true"></div>
       </div>
-    </nav>
+    </div>
 
     <!-- UI Element 2: Single Minimalist Settings Gear Button -->
     <button
@@ -298,11 +211,14 @@
           <!-- Graphics & Audio -->
           <div class="setting-group">
             <span class="setting-label">Graphics Quality</span>
-            <div class="segmented-control" role="group" aria-label="Graphics Quality">
+            <div class="segmented-control four-col" role="group" aria-label="Graphics Quality">
               <button id="quality-low" class="seg-btn" type="button" data-quality="low">
                 Low
               </button>
-              <button id="quality-high" class="seg-btn active" type="button" data-quality="high">
+              <button id="quality-medium" class="seg-btn active" type="button" data-quality="medium">
+                Medium
+              </button>
+              <button id="quality-high" class="seg-btn" type="button" data-quality="high">
                 High
               </button>
               <button id="quality-ultra" class="seg-btn" type="button" data-quality="ultra">

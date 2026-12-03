@@ -6,8 +6,6 @@ import type {
   WeatherMode,
 } from '../types';
 
-type DirectionKey = 'forward' | 'backward' | 'left' | 'right';
-
 export interface UICallbacks {
   onLookDelta: (dx: number, dy: number) => void;
   onZoomDelta: (delta: number) => void;
@@ -21,29 +19,35 @@ export interface UICallbacks {
   onFirstInteraction: () => void;
 }
 
+const SPRINT_THRESHOLD = 0.78;
+
 export class InputAndUI {
   public readonly movementState: MovementInputState = {
-    forward: false,
-    backward: false,
-    left: false,
-    right: false,
+    moveX: 0,
+    moveY: 0,
+    magnitude: 0,
     sprint: false,
   };
 
   private readonly settings: GameSettings;
   private readonly callbacks: UICallbacks;
 
-  // Independent multi-touch pointer tracking maps (Galaxy Z Fold 5 dual-thumb separation!)
-  private readonly padPointers = new Map<number, DirectionKey>();
+  // Strict pointerId isolation between bottom-left analog joystick & viewport camera look
+  private joystickPointerId: number | null = null;
+  private joystickCenterX = 0;
+  private joystickCenterY = 0;
+  private joystickMaxRadius = 38;
+  private joyX = 0;
+  private joyY = 0;
+  private joyMag = 0;
+
   private readonly lookPointers = new Map<number, { x: number; y: number }>();
   private lastPinchDist: number | null = null;
-
   private readonly keyState = new Set<string>();
-  private sprintToggled = false;
   private interacted = false;
 
-  private readonly dirButtons: Record<DirectionKey, HTMLButtonElement>;
-  private readonly sprintBtn: HTMLButtonElement;
+  private readonly joystickBase: HTMLElement;
+  private readonly joystickKnob: HTMLElement;
   private readonly settingsBtn: HTMLButtonElement;
   private readonly backdropEl: HTMLElement;
   private readonly modalEl: HTMLElement;
@@ -63,13 +67,8 @@ export class InputAndUI {
     this.settings = initialSettings;
     this.callbacks = callbacks;
 
-    this.dirButtons = {
-      forward: document.getElementById('btn-forward') as HTMLButtonElement,
-      backward: document.getElementById('btn-backward') as HTMLButtonElement,
-      left: document.getElementById('btn-left') as HTMLButtonElement,
-      right: document.getElementById('btn-right') as HTMLButtonElement,
-    };
-    this.sprintBtn = document.getElementById('btn-sprint') as HTMLButtonElement;
+    this.joystickBase = document.getElementById('joystick-base') as HTMLElement;
+    this.joystickKnob = document.getElementById('joystick-knob') as HTMLElement;
     this.settingsBtn = document.getElementById('btn-settings') as HTMLButtonElement;
     this.backdropEl = document.getElementById('settings-backdrop') as HTMLElement;
     this.modalEl = document.getElementById('settings-modal') as HTMLElement;
@@ -81,10 +80,11 @@ export class InputAndUI {
     this.speedLabel = document.getElementById('label-speed-value') as HTMLElement;
     this.weatherBadge = document.getElementById('weather-status-badge') as HTMLElement;
 
-    this.setupMovementPadMultiTouch();
+    this.setupAnalogJoystick();
     this.setupViewportMultiTouchLook(viewportEl);
     this.setupKeyboardSupport();
     this.setupSettingsModal();
+    this.syncInitialUIState();
     this.updateTimeReadout(this.settings.timeOfDay);
   }
 
@@ -93,7 +93,9 @@ export class InputAndUI {
     const h = Math.floor(wrapped);
     const m = Math.floor((wrapped - h) * 60);
     const formatted = `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
-    this.timeLabel.textContent = formatted;
+    if (this.timeLabel.textContent !== formatted) {
+      this.timeLabel.textContent = formatted;
+    }
     if (document.activeElement !== this.timeSlider) {
       this.timeSlider.value = wrapped.toFixed(2);
     }
@@ -110,86 +112,106 @@ export class InputAndUI {
     }
   }
 
-  private setupMovementPadMultiTouch(): void {
-    const pad = document.getElementById('movement-pad') as HTMLElement;
+  private syncInitialUIState(): void {
+    const qualityButtons = document.querySelectorAll<HTMLButtonElement>('[data-quality]');
+    qualityButtons.forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.quality === this.settings.quality);
+    });
+    const camButtons = document.querySelectorAll<HTMLButtonElement>('[data-camera]');
+    camButtons.forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.camera === this.settings.cameraMode);
+    });
+  }
 
-    const resolveDirFromElement = (el: Element | null): DirectionKey | null => {
-      if (!el) return null;
-      const btn = el.closest('button');
-      if (!btn) return null;
-      if (btn.id === 'btn-forward') return 'forward';
-      if (btn.id === 'btn-backward') return 'backward';
-      if (btn.id === 'btn-left') return 'left';
-      if (btn.id === 'btn-right') return 'right';
-      return null;
-    };
+  private setupAnalogJoystick(): void {
+    const base = this.joystickBase;
 
-    // Sprint toggle button
-    this.sprintBtn.addEventListener('pointerdown', (e) => {
-      e.stopPropagation();
-      e.preventDefault();
-      this.notifyInteraction();
-      this.sprintToggled = !this.sprintToggled;
-      this.sprintBtn.classList.toggle('sprint-active', this.sprintToggled);
-      this.sprintBtn.setAttribute('aria-pressed', String(this.sprintToggled));
+    const updateStickFromClient = (clientX: number, clientY: number) => {
+      const dx = clientX - this.joystickCenterX;
+      const dy = clientY - this.joystickCenterY;
+      const dist = Math.hypot(dx, dy);
+      const maxR = this.joystickMaxRadius;
+
+      let clampedX = dx;
+      let clampedY = dy;
+      if (dist > maxR && dist > 0.0001) {
+        const scale = maxR / dist;
+        clampedX = dx * scale;
+        clampedY = dy * scale;
+      }
+
+      const normMag = Math.min(1, dist / maxR);
+      this.joyX = clampedX / maxR;
+      this.joyY = -clampedY / maxR; // Pushing UP (negative screen Y) = +1 forward
+      this.joyMag = normMag;
+
+      this.joystickKnob.style.transform = `translate3d(${clampedX.toFixed(1)}px, ${clampedY.toFixed(1)}px, 0px)`;
+      base.classList.toggle('sprinting', normMag > SPRINT_THRESHOLD);
       this.recomputeMovementState();
-    });
+    };
 
-    // Directional pad buttons with per-pointerId tracking + smooth thumb-slide support
-    pad.addEventListener('pointerdown', (e) => {
-      const target = e.target as Element | null;
-      if (target?.closest('#btn-sprint')) return;
+    const resetStick = () => {
+      this.joystickPointerId = null;
+      this.joyX = 0;
+      this.joyY = 0;
+      this.joyMag = 0;
+      this.joystickKnob.style.transform = 'translate3d(0px, 0px, 0px)';
+      base.classList.remove('active', 'sprinting');
+      this.recomputeMovementState();
+    };
+
+    base.addEventListener('pointerdown', (e) => {
       e.stopPropagation();
       e.preventDefault();
       this.notifyInteraction();
 
-      const dir = resolveDirFromElement(target);
-      if (dir) {
-        try {
-          pad.setPointerCapture(e.pointerId);
-        } catch {
-          // Synthetic events without active pointer id capture gracefully ignored
-        }
-        this.padPointers.set(e.pointerId, dir);
-        this.recomputeMovementState();
+      if (this.joystickPointerId !== null) return;
+      this.joystickPointerId = e.pointerId;
+
+      const rect = base.getBoundingClientRect();
+      this.joystickCenterX = rect.left + rect.width * 0.5;
+      this.joystickCenterY = rect.top + rect.height * 0.5;
+      this.joystickMaxRadius = Math.max(28, rect.width * 0.31);
+
+      try {
+        base.setPointerCapture(e.pointerId);
+      } catch {
+        // Synthetic events gracefully ignore capture
       }
+
+      base.classList.add('active');
+      updateStickFromClient(e.clientX, e.clientY);
     });
 
-    pad.addEventListener('pointermove', (e) => {
-      if (!this.padPointers.has(e.pointerId)) return;
+    base.addEventListener('pointermove', (e) => {
+      if (e.pointerId !== this.joystickPointerId) return;
       e.stopPropagation();
       e.preventDefault();
-      const hovered = document.elementFromPoint(e.clientX, e.clientY);
-      const dir = resolveDirFromElement(hovered);
-      if (dir) {
-        this.padPointers.set(e.pointerId, dir);
-        this.recomputeMovementState();
-      }
+      updateStickFromClient(e.clientX, e.clientY);
     });
 
-    const releasePadPointer = (e: PointerEvent) => {
-      if (this.padPointers.delete(e.pointerId)) {
-        e.stopPropagation();
-        this.recomputeMovementState();
-      }
+    const onStickEnd = (e: PointerEvent) => {
+      if (e.pointerId !== this.joystickPointerId) return;
+      e.stopPropagation();
+      resetStick();
     };
 
-    pad.addEventListener('pointerup', releasePadPointer);
-    pad.addEventListener('pointercancel', releasePadPointer);
-    pad.addEventListener('lostpointercapture', releasePadPointer);
-
-    // Prevent context menu on long-press on mobile browsers
-    pad.addEventListener('contextmenu', (e) => e.preventDefault());
+    base.addEventListener('pointerup', onStickEnd);
+    base.addEventListener('pointercancel', onStickEnd);
+    base.addEventListener('lostpointercapture', onStickEnd);
+    base.addEventListener('contextmenu', (e) => e.preventDefault());
   }
 
   private setupViewportMultiTouchLook(viewportEl: HTMLElement): void {
     viewportEl.addEventListener('pointerdown', (e) => {
+      // Strictly isolate from joystick pointerId
+      if (e.pointerId === this.joystickPointerId) return;
       e.preventDefault();
       this.notifyInteraction();
       try {
         viewportEl.setPointerCapture(e.pointerId);
       } catch {
-        // Ignore synthetic event capture errors
+        // Synthetic events gracefully ignore capture
       }
       this.lookPointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
       if (this.lookPointers.size === 2) {
@@ -198,6 +220,7 @@ export class InputAndUI {
     });
 
     viewportEl.addEventListener('pointermove', (e) => {
+      if (e.pointerId === this.joystickPointerId) return;
       const prev = this.lookPointers.get(e.pointerId);
       if (!prev) return;
       e.preventDefault();
@@ -221,8 +244,7 @@ export class InputAndUI {
     });
 
     const endLookPointer = (e: PointerEvent) => {
-      this.lookPointers.delete(e.pointerId);
-      if (this.lookPointers.size < 2) {
+      if (this.lookPointers.delete(e.pointerId) && this.lookPointers.size < 2) {
         this.lastPinchDist = null;
       }
     };
@@ -241,24 +263,36 @@ export class InputAndUI {
       { passive: false }
     );
 
-    // Clear stuck inputs on tab switch / fold transition blur
-    const clearAllPointers = () => {
-      this.padPointers.clear();
+    const clearAllInputs = () => {
+      this.joystickPointerId = null;
+      this.joyX = 0;
+      this.joyY = 0;
+      this.joyMag = 0;
+      this.joystickKnob.style.transform = 'translate3d(0px, 0px, 0px)';
+      this.joystickBase.classList.remove('active', 'sprinting');
       this.lookPointers.clear();
       this.keyState.clear();
       this.lastPinchDist = null;
       this.recomputeMovementState();
     };
-    window.addEventListener('blur', clearAllPointers);
+
+    window.addEventListener('blur', clearAllInputs);
     document.addEventListener('visibilitychange', () => {
-      if (document.hidden) clearAllPointers();
+      if (document.hidden) clearAllInputs();
     });
   }
 
   private computePinchDistance(): number | null {
-    const pts = Array.from(this.lookPointers.values());
-    if (pts.length < 2) return null;
-    return Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
+    if (this.lookPointers.size < 2) return null;
+    let first: { x: number; y: number } | null = null;
+    for (const pt of this.lookPointers.values()) {
+      if (!first) {
+        first = pt;
+      } else {
+        return Math.hypot(first.x - pt.x, first.y - pt.y);
+      }
+    }
+    return null;
   }
 
   private setupKeyboardSupport(): void {
@@ -279,35 +313,31 @@ export class InputAndUI {
   }
 
   private recomputeMovementState(): void {
-    let f = false;
-    let b = false;
-    let l = false;
-    let r = false;
+    const keyY =
+      (this.keyState.has('KeyW') || this.keyState.has('ArrowUp') ? 1 : 0) -
+      (this.keyState.has('KeyS') || this.keyState.has('ArrowDown') ? 1 : 0);
+    const keyX =
+      (this.keyState.has('KeyD') || this.keyState.has('ArrowRight') ? 1 : 0) -
+      (this.keyState.has('KeyA') || this.keyState.has('ArrowLeft') ? 1 : 0);
+    const keyShift = this.keyState.has('ShiftLeft') || this.keyState.has('ShiftRight');
 
-    for (const dir of this.padPointers.values()) {
-      if (dir === 'forward') f = true;
-      if (dir === 'backward') b = true;
-      if (dir === 'left') l = true;
-      if (dir === 'right') r = true;
+    if (this.joyMag > 0.08) {
+      this.movementState.moveX = this.joyX;
+      this.movementState.moveY = this.joyY;
+      this.movementState.magnitude = this.joyMag;
+      this.movementState.sprint = this.joyMag > SPRINT_THRESHOLD || keyShift;
+    } else if (keyX !== 0 || keyY !== 0) {
+      const len = Math.hypot(keyX, keyY);
+      this.movementState.moveX = keyX / len;
+      this.movementState.moveY = keyY / len;
+      this.movementState.magnitude = keyShift ? 1.0 : 0.65;
+      this.movementState.sprint = keyShift;
+    } else {
+      this.movementState.moveX = 0;
+      this.movementState.moveY = 0;
+      this.movementState.magnitude = 0;
+      this.movementState.sprint = false;
     }
-
-    this.dirButtons.forward.classList.toggle('pressed', f);
-    this.dirButtons.backward.classList.toggle('pressed', b);
-    this.dirButtons.left.classList.toggle('pressed', l);
-    this.dirButtons.right.classList.toggle('pressed', r);
-
-    if (this.keyState.has('KeyW') || this.keyState.has('ArrowUp')) f = true;
-    if (this.keyState.has('KeyS') || this.keyState.has('ArrowDown')) b = true;
-    if (this.keyState.has('KeyA') || this.keyState.has('ArrowLeft')) l = true;
-    if (this.keyState.has('KeyD') || this.keyState.has('ArrowRight')) r = true;
-
-    const keySprint = this.keyState.has('ShiftLeft') || this.keyState.has('ShiftRight');
-
-    this.movementState.forward = f;
-    this.movementState.backward = b;
-    this.movementState.left = l;
-    this.movementState.right = r;
-    this.movementState.sprint = this.sprintToggled || keySprint;
   }
 
   private setupSettingsModal(): void {
@@ -327,7 +357,6 @@ export class InputAndUI {
     });
     this.modalEl.addEventListener('pointerdown', (e) => e.stopPropagation());
 
-    // 1. Camera Mode Buttons
     const camButtons = Array.from(
       document.querySelectorAll<HTMLButtonElement>('[data-camera]')
     );
@@ -340,7 +369,6 @@ export class InputAndUI {
       });
     }
 
-    // 2. Weather Mode & Manual Preset Buttons
     const weatherButtons = Array.from(
       document.querySelectorAll<HTMLButtonElement>('[data-weather]')
     );
@@ -353,7 +381,6 @@ export class InputAndUI {
       });
     }
 
-    // 3. Auto Day/Night Toggle, Manual Time Slider & Cycle Speed Slider
     this.autoTimeToggle.addEventListener('change', () => {
       this.settings.autoTime = this.autoTimeToggle.checked;
       this.callbacks.onAutoTimeChange(this.settings.autoTime);
@@ -373,7 +400,6 @@ export class InputAndUI {
       this.callbacks.onCycleSpeedChange(val);
     });
 
-    // 4. Graphics Quality Selector
     const qualityButtons = Array.from(
       document.querySelectorAll<HTMLButtonElement>('[data-quality]')
     );
@@ -386,7 +412,6 @@ export class InputAndUI {
       });
     }
 
-    // 5. Ambient Sound Toggle
     const audioToggle = document.getElementById('toggle-audio') as HTMLInputElement;
     audioToggle.addEventListener('change', () => {
       this.settings.soundEnabled = audioToggle.checked;
