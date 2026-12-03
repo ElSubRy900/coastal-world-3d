@@ -111,14 +111,17 @@ export class WeatherDayNightSystem {
   private readonly hemiLight: THREE.HemisphereLight;
   private readonly lightningLight: THREE.DirectionalLight;
 
-  private readonly starPoints: THREE.Points;
-  private readonly starMat: THREE.PointsMaterial;
+  private readonly starDomeMesh: THREE.Mesh;
+  private readonly starDomeMat: THREE.ShaderMaterial;
+  private readonly moonGroup = new THREE.Group();
   private readonly moonMesh: THREE.Mesh;
   private readonly moonMat: THREE.MeshBasicMaterial;
+  private readonly moonHaloMesh: THREE.Mesh;
+  private readonly moonHaloMat: THREE.MeshBasicMaterial;
 
-  private cloudInst!: THREE.InstancedMesh;
-  private cloudMat!: THREE.MeshBasicMaterial;
-  private cloudDriftX = 0;
+  private readonly cloudDomeMesh: THREE.Mesh;
+  private readonly cloudDomeMat: THREE.ShaderMaterial;
+  private skyElapsed = 0;
 
   private rainSegments!: THREE.LineSegments;
   private rainMat!: THREE.LineBasicMaterial;
@@ -149,7 +152,6 @@ export class WeatherDayNightSystem {
   private readonly tmpLightRight = new THREE.Vector3();
   private readonly tmpLightUp = new THREE.Vector3();
   private readonly tmpSunWarmth = new THREE.Color();
-  private readonly tmpCloudTint = new THREE.Color();
   private readonly tmpFogColor = new THREE.Color();
 
   private readonly cDayFog = new THREE.Color(0x8bbbe0);
@@ -163,10 +165,6 @@ export class WeatherDayNightSystem {
   private readonly cHemiSet = new THREE.Color(0xe09f78);
   private readonly cHemiNight = new THREE.Color(0x1e324c);
   private readonly cGroundNight = new THREE.Color(0x111824);
-  private readonly cCloudDay = new THREE.Color(0xf5f8fc);
-  private readonly cCloudSet = new THREE.Color(0xf2ad85);
-  private readonly cCloudStorm = new THREE.Color(0x4b5664);
-  private readonly cCloudNight = new THREE.Color(0x182230);
   private readonly cSkyDayRefl = new THREE.Color(0x4b8ec9);
   private readonly cSkySetRefl = new THREE.Color(0xd47d56);
   private readonly cSkyNightRefl = new THREE.Color(0x0d1b2d);
@@ -224,27 +222,49 @@ export class WeatherDayNightSystem {
     this.lightningLight.position.set(25, 95, 130);
     scene.add(this.lightningLight);
 
-    // 4. Starry Night Sky Dome & 3D Moon (hidden during daytime for 0 draw calls!)
-    const { points, material } = this.createStarfield();
-    this.starPoints = points;
-    this.starMat = material;
-    this.starPoints.visible = false;
-    scene.add(this.starPoints);
+    // 4. Astronomical Starfield + Milky Way Shader Dome (1 draw call at night, 0 in daylight!)
+    const starDome = this.createStarfieldMilkyWayDome();
+    this.starDomeMesh = starDome.mesh;
+    this.starDomeMat = starDome.material;
+    this.starDomeMesh.visible = false;
+    scene.add(this.starDomeMesh);
 
+    // 5. Realistic Shaded Lunar Disc (mare & craters) + Soft Atmospheric Moonlit Glow Halo
+    const lunarTex = this.createLunarSurfaceTexture();
+    const moonGlowTex = this.createMoonHaloTexture();
     this.moonMat = new THREE.MeshBasicMaterial({
-      color: 0xeef5ff,
+      map: lunarTex,
+      color: 0xf4f7ff,
       transparent: true,
       opacity: 0,
       fog: false,
+      depthWrite: false,
     });
-    this.moonMesh = new THREE.Mesh(new THREE.SphereGeometry(22, 14, 14), this.moonMat);
-    this.moonMesh.visible = false;
-    scene.add(this.moonMesh);
+    this.moonMesh = new THREE.Mesh(new THREE.SphereGeometry(26, 20, 20), this.moonMat);
+    this.moonGroup.add(this.moonMesh);
 
-    // 5. Drifting Atmospheric Cloud Layer (1 single InstancedMesh draw call!)
-    this.buildInstancedCloudLayer();
+    this.moonHaloMat = new THREE.MeshBasicMaterial({
+      map: moonGlowTex,
+      color: 0xaacbff,
+      transparent: true,
+      opacity: 0,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      fog: false,
+    });
+    this.moonHaloMesh = new THREE.Mesh(new THREE.PlaneGeometry(195, 195), this.moonHaloMat);
+    this.moonHaloMesh.position.z = -12;
+    this.moonGroup.add(this.moonHaloMesh);
+    this.moonGroup.visible = false;
+    scene.add(this.moonGroup);
 
-    // 6. GPU Wind-Slanted Rain Particle Streaks
+    // 6. Realistic Volumetric-Look FBM Cloud Sky Dome (1 single GPU shader draw call!)
+    const cloudDome = this.createVolumetricCloudDome();
+    this.cloudDomeMesh = cloudDome.mesh;
+    this.cloudDomeMat = cloudDome.material;
+    scene.add(this.cloudDomeMesh);
+
+    // 7. GPU Wind-Slanted Rain Particle Streaks
     this.buildRainSystem(3800);
 
     // 7. Procedural Branching 3D Lightning Bolts
@@ -437,24 +457,30 @@ export class WeatherDayNightSystem {
       .add(this.moonLight.target.position);
     this.moonLight.intensity = this.nightFactor * 1.15 * (0.4 + 0.6 * this.cur.sunDimming);
 
-    // Starfield & Moon (hidden completely in daylight for 0 draw calls!)
+    this.skyElapsed += dt;
+
+    // 4b. Astronomical Starfield + Milky Way & Shaded Moon (0 draw calls in daylight!)
     const clearSkyVis = Math.max(0, 1.0 - this.cur.cloudCover * 0.92);
     const showNightSky = this.nightFactor > 0.02;
-    this.starPoints.visible = showNightSky && clearSkyVis > 0.05;
-    if (this.starPoints.visible) {
-      this.starPoints.position.set(cameraPos.x, 0, cameraPos.z);
-      this.starPoints.rotation.y = timeOfDay * 0.04;
-      this.starMat.opacity = this.nightFactor * clearSkyVis * 0.95;
+
+    this.starDomeMesh.visible = showNightSky && clearSkyVis > 0.04;
+    if (this.starDomeMesh.visible) {
+      this.starDomeMesh.position.set(cameraPos.x, 0, cameraPos.z);
+      const su = this.starDomeMat.uniforms;
+      su['uTime'].value = this.skyElapsed;
+      su['uNightVis'].value = this.nightFactor * clearSkyVis;
+      su['uStarRotY'].value = timeOfDay * 0.055;
     }
 
-    this.moonMesh.visible = showNightSky;
+    this.moonGroup.visible = showNightSky;
     if (showNightSky) {
-      this.moonMesh.position
-        .copy(this.tmpMoonVec)
-        .multiplyScalar(1080);
-      this.moonMesh.position.x += cameraPos.x;
-      this.moonMesh.position.z += cameraPos.z;
-      this.moonMat.opacity = this.nightFactor * Math.max(0.15, clearSkyVis);
+      this.moonGroup.position.copy(this.tmpMoonVec).multiplyScalar(1080);
+      this.moonGroup.position.x += cameraPos.x;
+      this.moonGroup.position.z += cameraPos.z;
+      this.moonGroup.lookAt(cameraPos);
+      const moonAlpha = this.nightFactor * Math.max(0.22, clearSkyVis);
+      this.moonMat.opacity = moonAlpha;
+      this.moonHaloMat.opacity = moonAlpha * 0.58;
     }
 
     // Water specular direction & tint + Lightweight Ocean sky/horizon reflection colors
@@ -503,120 +529,398 @@ export class WeatherDayNightSystem {
     this.fogDensity = this.cur.fogDensity;
     this.horizonReflColor.copy(this.tmpFogColor);
 
-    // 6. Drift Single-Draw-Call Instanced Cloud Layer
-    this.cloudDriftX = (this.cloudDriftX + dt * (2.6 + this.cur.windStrength * 6.5)) % 400;
-    this.cloudInst.position.set(
-      cameraPos.x * 0.85 + this.cloudDriftX - 200,
-      0,
-      cameraPos.z * 0.85
-    );
-    this.cloudMat.opacity = this.cur.cloudCover * 0.68;
-    this.tmpCloudTint
-      .copy(this.cCloudDay)
-      .lerp(this.cCloudSet, sunsetFactor * 0.75)
-      .lerp(this.cCloudStorm, (1.0 - this.cur.sunDimming) * 0.8)
-      .lerp(this.cCloudNight, this.nightFactor * 0.82);
-    this.cloudMat.color.copy(this.tmpCloudTint);
-    this.cloudInst.visible = this.cloudMat.opacity > 0.02;
-
-    // 7. Update GPU Wind-Driven Rain Streaks around Camera
+    // 6. Update GPU Wind-Driven Rain Streaks around Camera
     this.updateRainParticles(dt, cameraPos);
 
-    // 8. Thunderstorm Lightning Flashes & Branching Sky Bolts
+    // 7. Thunderstorm Lightning Flashes & Branching Sky Bolts
     this.updateThunderstormLightning(dt, target.thunderEnabled, cameraPos);
+
+    // 8. Volumetric-Shaded FBM Cloud Sky Dome (1 draw call, backlit silver-lining & lightning glow!)
+    this.cloudDomeMesh.position.set(cameraPos.x, 0, cameraPos.z);
+    const cu = this.cloudDomeMat.uniforms;
+    cu['uTime'].value += dt * (0.012 + this.cur.windStrength * 0.032);
+    cu['uSunDir'].value.copy(this.tmpSunVec);
+    cu['uMoonDir'].value.copy(this.tmpMoonVec);
+    cu['uCloudCover'].value = this.cur.cloudCover;
+    cu['uDayFactor'].value = dayFactor;
+    cu['uSunsetFactor'].value = sunsetFactor;
+    cu['uNightFactor'].value = this.nightFactor;
+    cu['uStormFactor'].value = 1.0 - this.cur.sunDimming;
+    cu['uLightningFlash'].value = this.lightningFlashIntensity;
   }
 
-  private createStarfield(): { points: THREE.Points; material: THREE.PointsMaterial } {
-    const count = 900;
-    const positions = new Float32Array(count * 3);
-    const colors = new Float32Array(count * 3);
-    let seed = 1337;
-    const rand = () => {
-      seed = (seed * 1664525 + 1013904223) >>> 0;
-      return seed / 4294967296;
-    };
-
-    const tmpC = new THREE.Color();
-    for (let i = 0; i < count; i++) {
-      const theta = rand() * Math.PI * 2;
-      const phi = Math.acos(0.06 + rand() * 0.94);
-      const r = 1150;
-      positions[i * 3] = r * Math.sin(phi) * Math.cos(theta);
-      positions[i * 3 + 1] = r * Math.cos(phi);
-      positions[i * 3 + 2] = r * Math.sin(phi) * Math.sin(theta);
-
-      const temp = rand();
-      tmpC.setHex(temp < 0.25 ? 0xcadfff : temp < 0.75 ? 0xfafcff : 0xffe6c7);
-      const b = 0.55 + rand() * 0.45;
-      colors[i * 3] = tmpC.r * b;
-      colors[i * 3 + 1] = tmpC.g * b;
-      colors[i * 3 + 2] = tmpC.b * b;
-    }
-
-    const geo = new THREE.BufferGeometry();
-    geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
-    geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
-
-    const material = new THREE.PointsMaterial({
-      size: 2.5,
-      sizeAttenuation: false,
-      vertexColors: true,
+  private createStarfieldMilkyWayDome(): { mesh: THREE.Mesh; material: THREE.ShaderMaterial } {
+    const geo = new THREE.SphereGeometry(1160, 32, 20);
+    const material = new THREE.ShaderMaterial({
+      side: THREE.BackSide,
       transparent: true,
-      opacity: 0,
       depthWrite: false,
       fog: false,
       blending: THREE.AdditiveBlending,
+      uniforms: {
+        uTime: { value: 0 },
+        uNightVis: { value: 0 },
+        uStarRotY: { value: 0 },
+      },
+      vertexShader: /* glsl */ `
+        varying vec3 vDir;
+        void main() {
+          vDir = normalize(position);
+          gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+        }
+      `,
+      fragmentShader: /* glsl */ `
+        uniform float uTime;
+        uniform float uNightVis;
+        uniform float uStarRotY;
+        varying vec3 vDir;
+
+        float hash31(vec3 p) {
+          p = fract(p * vec3(443.8975, 397.2973, 491.1871));
+          p += dot(p, p.yxz + 19.19);
+          return fract((p.x + p.y) * p.z);
+        }
+
+        vec3 hash33(vec3 p) {
+          p = fract(p * vec3(443.897, 441.423, 437.195));
+          p += dot(p, p.yxz + 19.19);
+          return fract((p.xxy + p.yxx) * p.zyx);
+        }
+
+        float vnoise(vec3 p) {
+          vec3 i = floor(p);
+          vec3 f = fract(p);
+          f = f * f * (3.0 - 2.0 * f);
+          float n000 = hash31(i + vec3(0.0, 0.0, 0.0));
+          float n100 = hash31(i + vec3(1.0, 0.0, 0.0));
+          float n010 = hash31(i + vec3(0.0, 1.0, 0.0));
+          float n110 = hash31(i + vec3(1.0, 1.0, 0.0));
+          float n001 = hash31(i + vec3(0.0, 0.0, 1.0));
+          float n101 = hash31(i + vec3(1.0, 0.0, 1.0));
+          float n011 = hash31(i + vec3(0.0, 1.0, 1.0));
+          float n111 = hash31(i + vec3(1.0, 1.0, 1.0));
+          float nx00 = mix(n000, n100, f.x);
+          float nx10 = mix(n010, n110, f.x);
+          float nx01 = mix(n001, n101, f.x);
+          float nx11 = mix(n011, n111, f.x);
+          return mix(mix(nx00, nx10, f.y), mix(nx01, nx11, f.y), f.z);
+        }
+
+        float fbm3(vec3 p) {
+          float v = 0.0;
+          float a = 0.52;
+          for (int i = 0; i < 4; i++) {
+            v += a * vnoise(p);
+            p = p * 2.08 + vec3(13.7, 7.3, 19.1);
+            a *= 0.5;
+          }
+          return v;
+        }
+
+        vec3 starLayer(vec3 d, float scale, float threshold, float sharpness, float horizonTwinkle) {
+          vec3 p = d * scale;
+          vec3 cell = floor(p);
+          vec3 f = fract(p);
+          vec3 rnd = hash33(cell);
+          // Only populate cells above threshold for natural sky density
+          if (rnd.x < threshold) return vec3(0.0);
+          vec3 starOffset = 0.16 + 0.68 * rnd;
+          vec3 diff = f - starOffset;
+          float distSq = dot(diff, diff);
+          float pinpoint = exp(-distSq * sharpness);
+
+          // Power-law astronomical magnitude distribution (many faint pinpoint stars, few bright ones)
+          float magRand = hash31(cell + vec3(31.7, 17.3, 5.1));
+          float mag = pow(magRand, 6.5) * 1.45 + 0.14;
+
+          // Subtle twinkling stronger near the horizon
+          float twPhase = rnd.y * 6.28318 + uTime * (1.8 + rnd.z * 3.4);
+          float twinkle = 1.0 + sin(twPhase) * (0.08 + 0.28 * horizonTwinkle);
+
+          // Realistic Kelvin star color temperatures (blue-white O/B, pure white A/F, soft amber K/M)
+          vec3 starCol = mix(
+            vec3(0.76, 0.88, 1.0),
+            mix(vec3(0.98, 0.99, 1.0), vec3(1.0, 0.86, 0.68), smoothstep(0.55, 0.95, rnd.z)),
+            smoothstep(0.15, 0.62, rnd.z)
+          );
+          return starCol * (pinpoint * mag * twinkle);
+        }
+
+        void main() {
+          vec3 d = normalize(vDir);
+          if (d.y <= 0.005 || uNightVis <= 0.005) discard;
+
+          float c = cos(uStarRotY);
+          float s = sin(uStarRotY);
+          vec3 rd = vec3(d.x * c - d.z * s, d.y, d.x * s + d.z * c);
+
+          float horizonFade = smoothstep(0.02, 0.22, d.y);
+          float horizonTwinkle = 1.0 - smoothstep(0.05, 0.45, d.y);
+
+          // 3 overlapping pinpoint star magnitude layers
+          vec3 stars = vec3(0.0);
+          stars += starLayer(rd, 135.0, 0.56, 220.0, horizonTwinkle) * 0.72;
+          stars += starLayer(rd, 74.0, 0.66, 175.0, horizonTwinkle) * 1.05;
+          stars += starLayer(rd, 36.0, 0.78, 145.0, horizonTwinkle) * 1.38;
+
+          // Subtle realistic Milky Way galactic dust band arching across clear night skies
+          vec3 galNormal = normalize(vec3(0.54, 0.44, -0.72));
+          float galLat = dot(rd, galNormal);
+          float galBand = exp(-galLat * galLat * 13.5);
+          float mwCloud = fbm3(rd * 3.6 + vec3(2.4, -1.1, 4.2));
+          float dustRift = smoothstep(0.42, 0.74, fbm3(rd * 7.8 + vec3(9.1, 3.2, -5.4)));
+          float mwFine = fbm3(rd * 18.0);
+
+          float mwDensity = galBand * smoothstep(0.32, 0.84, mwCloud) * (1.0 - dustRift * 0.58);
+          vec3 mwColor = mix(vec3(0.16, 0.23, 0.36), vec3(0.34, 0.36, 0.44), mwFine);
+          vec3 milkyWay = mwColor * mwDensity * 0.52;
+
+          // Extra faint unresolved star dust concentrated along the Milky Way
+          stars += starLayer(rd + vec3(0.37), 185.0, 0.42, 240.0, horizonTwinkle) * (0.45 * galBand);
+
+          vec3 col = (stars + milkyWay) * horizonFade * uNightVis;
+          gl_FragColor = vec4(col, 1.0);
+        }
+      `,
     });
 
-    const points = new THREE.Points(geo, material);
-    points.frustumCulled = false;
-    return { points, material };
+    const mesh = new THREE.Mesh(geo, material);
+    mesh.frustumCulled = false;
+    mesh.renderOrder = 1;
+    return { mesh, material };
   }
 
-  private buildInstancedCloudLayer(): void {
-    let seed = 9001;
+  private createVolumetricCloudDome(): { mesh: THREE.Mesh; material: THREE.ShaderMaterial } {
+    const geo = new THREE.SphereGeometry(1200, 32, 20);
+    const material = new THREE.ShaderMaterial({
+      side: THREE.BackSide,
+      transparent: true,
+      depthWrite: false,
+      fog: false,
+      uniforms: {
+        uTime: { value: 0 },
+        uSunDir: { value: new THREE.Vector3(0.4, 0.35, 0.85) },
+        uMoonDir: { value: new THREE.Vector3(-0.3, 0.45, 0.72) },
+        uCloudCover: { value: 0.12 },
+        uDayFactor: { value: 1.0 },
+        uSunsetFactor: { value: 0.0 },
+        uNightFactor: { value: 0.0 },
+        uStormFactor: { value: 0.0 },
+        uLightningFlash: { value: 0.0 },
+      },
+      vertexShader: /* glsl */ `
+        varying vec3 vDir;
+        void main() {
+          vDir = normalize(position);
+          gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+        }
+      `,
+      fragmentShader: /* glsl */ `
+        uniform float uTime;
+        uniform vec3 uSunDir;
+        uniform vec3 uMoonDir;
+        uniform float uCloudCover;
+        uniform float uDayFactor;
+        uniform float uSunsetFactor;
+        uniform float uNightFactor;
+        uniform float uStormFactor;
+        uniform float uLightningFlash;
+        varying vec3 vDir;
+
+        float hash21(vec2 p) {
+          p = fract(p * vec2(123.34, 456.21));
+          p += dot(p, p + 45.32);
+          return fract(p.x * p.y);
+        }
+
+        float noise2(vec2 p) {
+          vec2 i = floor(p);
+          vec2 f = fract(p);
+          vec2 u = f * f * (3.0 - 2.0 * f);
+          float a = hash21(i);
+          float b = hash21(i + vec2(1.0, 0.0));
+          float c = hash21(i + vec2(0.0, 1.0));
+          float d = hash21(i + vec2(1.0, 1.0));
+          return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+        }
+
+        float fbmCloud(vec2 p) {
+          float v = 0.0;
+          float a = 0.52;
+          mat2 rot = mat2(0.80, 0.60, -0.60, 0.80);
+          for (int i = 0; i < 5; i++) {
+            v += a * noise2(p);
+            p = rot * p * 2.06 + vec2(3.1, 1.7);
+            a *= 0.50;
+          }
+          return v;
+        }
+
+        float sampleCumulus(vec2 uv, float cover) {
+          vec2 drift = vec2(uTime * 1.15, uTime * 0.34);
+          float base = fbmCloud(uv * 0.92 + drift);
+          float detail = fbmCloud(uv * 2.35 - drift * 0.45);
+          float shape = base * 0.78 + detail * 0.22;
+          // Map cloudCover (0.12 clear -> 1.0 storm) cleanly to cumulus threshold
+          float thresh = mix(0.60, 0.24, clamp(cover, 0.0, 1.0));
+          float softness = mix(0.18, 0.28, clamp(cover, 0.0, 1.0));
+          return smoothstep(thresh, thresh + softness, shape);
+        }
+
+        void main() {
+          vec3 dir = normalize(vDir);
+          if (dir.y <= 0.01) discard;
+
+          // Curved atmospheric ceiling projection stretching naturally to the distant sea horizon
+          vec2 skyUV = dir.xz / (dir.y + 0.16);
+          float density = sampleCumulus(skyUV, uCloudCover);
+
+          // Delicate high-altitude wispy cirrus streaks in clear/partly cloudy skies
+          vec2 cirrusUV = skyUV * vec2(1.75, 0.72) + vec2(uTime * 0.55, -uTime * 0.12);
+          float cirrusNoise = fbmCloud(cirrusUV * 1.35);
+          float cirrus = smoothstep(0.62, 0.86, cirrusNoise) * 0.26 * (1.0 - uStormFactor * 0.7);
+
+          float totalAlpha = clamp(density * 0.94 + cirrus * (1.0 - density), 0.0, 0.96);
+          float horizonFade = smoothstep(0.015, 0.17, dir.y);
+          totalAlpha *= horizonFade;
+          if (totalAlpha < 0.004) discard;
+
+          // Volumetric self-shadowing: sample optical density shifted toward active Sun or Moon!
+          vec3 lightDir = normalize(mix(uSunDir, uMoonDir, smoothstep(0.35, 0.75, uNightFactor)));
+          vec2 sunStep = lightDir.xz / max(lightDir.y + 0.35, 0.25) * 0.14;
+          float shadowDensity = sampleCumulus(skyUV + sunStep, uCloudCover);
+          float litTop = exp(-shadowDensity * 2.15);
+          float litMix = clamp(litTop * 0.82 + 0.18 * (1.0 - density), 0.0, 1.0);
+
+          // Mie forward-scattering silver-lining glow near the sun / moon
+          float sunAlign = max(dot(dir, normalize(uSunDir)), 0.0);
+          float moonAlign = max(dot(dir, normalize(uMoonDir)), 0.0);
+          float sunSilver = pow(sunAlign, 8.0) * (1.0 - uNightFactor) * (0.45 + 0.55 * (1.0 - density));
+          float moonSilver = pow(moonAlign, 7.0) * uNightFactor * (0.35 + 0.45 * (1.0 - density));
+
+          // Time-of-day physically inspired sunlit & shadow cloud palettes
+          vec3 dayLit = vec3(0.99, 0.99, 1.0);
+          vec3 dayShadow = vec3(0.58, 0.67, 0.79);
+
+          vec3 sunsetLit = vec3(1.0, 0.67, 0.42);
+          vec3 sunsetShadow = vec3(0.42, 0.30, 0.46);
+
+          vec3 stormLit = vec3(0.44, 0.48, 0.54);
+          vec3 stormShadow = vec3(0.18, 0.21, 0.26);
+
+          vec3 nightLit = vec3(0.17, 0.23, 0.33);
+          vec3 nightShadow = vec3(0.05, 0.08, 0.13);
+
+          vec3 cLit = mix(dayLit, sunsetLit, uSunsetFactor * 0.88);
+          vec3 cShd = mix(dayShadow, sunsetShadow, uSunsetFactor * 0.85);
+
+          cLit = mix(cLit, stormLit, uStormFactor * 0.85);
+          cShd = mix(cShd, stormShadow, uStormFactor * 0.85);
+
+          cLit = mix(cLit, nightLit, uNightFactor * 0.94);
+          cShd = mix(cShd, nightShadow, uNightFactor * 0.94);
+
+          vec3 cloudCol = mix(cShd, cLit, litMix);
+
+          // Add warm golden/silver sun rim & cool lunar rim
+          vec3 sunRimCol = mix(vec3(1.0, 0.96, 0.88), vec3(1.0, 0.58, 0.26), uSunsetFactor);
+          cloudCol += sunRimCol * sunSilver * (1.0 - uStormFactor * 0.72) * 0.55;
+          cloudCol += vec3(0.55, 0.72, 0.96) * moonSilver * 0.42;
+
+          // Dramatic internal storm cloud illumination during thunderstorm lightning flashes
+          cloudCol += vec3(0.62, 0.76, 0.98) * uLightningFlash * (0.35 + 0.65 * density);
+
+          gl_FragColor = vec4(cloudCol, totalAlpha);
+        }
+      `,
+    });
+
+    const mesh = new THREE.Mesh(geo, material);
+    mesh.frustumCulled = false;
+    mesh.renderOrder = 2;
+    return { mesh, material };
+  }
+
+  private createLunarSurfaceTexture(): THREE.CanvasTexture {
+    const size = 256;
+    const canvas = document.createElement('canvas');
+    canvas.width = size;
+    canvas.height = size;
+    const ctx = canvas.getContext('2d')!;
+
+    // Bright highland lunar regolith base
+    const baseGrad = ctx.createRadialGradient(size * 0.46, size * 0.46, 12, size * 0.5, size * 0.5, size * 0.5);
+    baseGrad.addColorStop(0, '#f5f4ee');
+    baseGrad.addColorStop(0.78, '#dcdad1');
+    baseGrad.addColorStop(1, '#a9aab0');
+    ctx.fillStyle = baseGrad;
+    ctx.fillRect(0, 0, size, size);
+
+    // Subtle dark basaltic lunar maria (Imbrium, Serenitatis, Tranquillitatis, Oceanus Procellarum)
+    const maria: [number, number, number, number, number][] = [
+      [0.36, 0.38, 42, 34, 0.26],
+      [0.58, 0.42, 36, 30, 0.24],
+      [0.64, 0.56, 34, 28, 0.22],
+      [0.30, 0.58, 38, 44, 0.19],
+      [0.49, 0.30, 26, 20, 0.18],
+      [0.72, 0.48, 20, 18, 0.22],
+    ];
+    for (const [mx, my, rx, ry, alpha] of maria) {
+      const g = ctx.createRadialGradient(mx * size, my * size, 4, mx * size, my * size, Math.max(rx, ry));
+      g.addColorStop(0, `rgba(74, 80, 92, ${alpha})`);
+      g.addColorStop(0.65, `rgba(96, 102, 114, ${alpha * 0.65})`);
+      g.addColorStop(1, 'rgba(96, 102, 114, 0)');
+      ctx.fillStyle = g;
+      ctx.beginPath();
+      ctx.ellipse(mx * size, my * size, rx, ry, 0.25, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Crisp subtle impact craters & bright highland ejecta rims (deterministic PRNG)
+    let seed = 4207;
     const rand = () => {
       seed = (seed * 1664525 + 1013904223) >>> 0;
       return seed / 4294967296;
     };
-
-    const count = 32;
-    const planeGeo = new THREE.PlaneGeometry(1, 1);
-    planeGeo.rotateX(Math.PI * 0.5); // Face downward toward coastal town & camera
-
-    this.cloudMat = new THREE.MeshBasicMaterial({
-      map: this.assets.cloudTexture,
-      transparent: true,
-      opacity: 0.12,
-      depthWrite: false,
-      fog: true,
-      side: THREE.DoubleSide,
-    });
-
-    this.cloudInst = new THREE.InstancedMesh(planeGeo, this.cloudMat, count);
-    this.cloudInst.frustumCulled = false;
-    this.cloudInst.castShadow = false;
-    this.cloudInst.receiveShadow = false;
-
-    const m = new THREE.Matrix4();
-    const pos = new THREE.Vector3();
-    const quat = new THREE.Quaternion();
-    const scale = new THREE.Vector3();
-    const up = new THREE.Vector3(0, 1, 0);
-
-    for (let i = 0; i < count; i++) {
-      const bx = (rand() - 0.5) * 1400;
-      const bz = (rand() - 0.35) * 1200;
-      const by = 145 + rand() * 85;
-      const w = 180 + rand() * 230;
-      pos.set(bx, by, bz);
-      quat.setFromAxisAngle(up, rand() * Math.PI * 2);
-      scale.set(w, 1, w * 0.65);
-      m.compose(pos, quat, scale);
-      this.cloudInst.setMatrixAt(i, m);
+    for (let i = 0; i < 42; i++) {
+      const cx = (0.14 + rand() * 0.72) * size;
+      const cy = (0.14 + rand() * 0.72) * size;
+      const r = 2.5 + rand() * 9.5;
+      ctx.fillStyle = `rgba(92, 96, 108, ${0.12 + rand() * 0.12})`;
+      ctx.beginPath();
+      ctx.arc(cx, cy, r, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = `rgba(255, 255, 250, ${0.14 + rand() * 0.14})`;
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      ctx.arc(cx - r * 0.15, cy - r * 0.15, r * 0.92, 0, Math.PI * 2);
+      ctx.stroke();
     }
-    this.cloudInst.instanceMatrix.needsUpdate = true;
-    this.scene.add(this.cloudInst);
+
+    const tex = new THREE.CanvasTexture(canvas);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    tex.needsUpdate = true;
+    return tex;
+  }
+
+  private createMoonHaloTexture(): THREE.CanvasTexture {
+    const size = 256;
+    const canvas = document.createElement('canvas');
+    canvas.width = size;
+    canvas.height = size;
+    const ctx = canvas.getContext('2d')!;
+    const g = ctx.createRadialGradient(size * 0.5, size * 0.5, 10, size * 0.5, size * 0.5, size * 0.5);
+    g.addColorStop(0.0, 'rgba(220, 236, 255, 0.65)');
+    g.addColorStop(0.22, 'rgba(170, 206, 250, 0.28)');
+    g.addColorStop(0.55, 'rgba(110, 158, 224, 0.08)');
+    g.addColorStop(1.0, 'rgba(80, 120, 190, 0.0)');
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, size, size);
+
+    const tex = new THREE.CanvasTexture(canvas);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    tex.needsUpdate = true;
+    return tex;
   }
 
   private buildRainSystem(count: number): void {

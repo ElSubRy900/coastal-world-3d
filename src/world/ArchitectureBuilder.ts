@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import type { InteractiveSeat } from '../types';
 import { AssetManager } from '../assets/AssetManager';
-import { getTownProfileY } from './TerrainElevation';
+import { getTerrainHeight, getTownProfileY } from './TerrainElevation';
 
 export interface HouseConfig {
   x: number;
@@ -683,15 +683,21 @@ export class ArchitectureBuilder {
 
     // Optional Café / Bistro outdoor sidewalk patio tables & umbrellas
     if (cfg.hasOutdoorPatio) {
+      group.updateMatrixWorld(true);
       for (const side of [-1, 1]) {
         const tx = side * Math.min(w * 0.3, 2.8);
         const tz = d * 0.5 + 1.85;
-        this.buildCafeTableSet(group, colGroup, tx, tz, cfg.awningColor);
+        const tableWorld = new THREE.Vector3(tx, 0, tz).applyMatrix4(group.matrixWorld);
+        const patioWorldY = Math.max(
+          getTerrainHeight(tableWorld.x, tableWorld.z),
+          getTownProfileY(tableWorld.z) + 0.16
+        );
+        const floorLocalY = patioWorldY - group.position.y;
 
-        // Compute world-space tabletop position so real GLB flower vase / coffee mug props can sit on top
-        const worldPt = new THREE.Vector3(tx, 0.76, tz);
-        group.updateMatrixWorld(true);
-        worldPt.applyMatrix4(group.matrixWorld);
+        this.buildCafeTableSet(group, colGroup, tx, tz, floorLocalY, patioWorldY, cfg.awningColor);
+
+        // Compute exact world-space tabletop position so GLB coffee mugs/cups sit cleanly on top
+        const worldPt = new THREE.Vector3(tx, floorLocalY + 0.76, tz).applyMatrix4(group.matrixWorld);
         this.patioTableTops.push(worldPt);
       }
     }
@@ -845,26 +851,51 @@ export class ArchitectureBuilder {
     colGroup: THREE.Group,
     tx: number,
     tz: number,
+    floorLocalY: number,
+    patioWorldY: number,
     umbrellaColor: number
   ): void {
-    // Round cafe tabletop + pedestal
+    // If the sidewalk/patio sits above or below building baseY (e.g. sloped Coastal Avenue),
+    // add a crisp level stone patio plinth flush with floorLocalY so chairs & table sit 100% level!
+    if (Math.abs(floorLocalY) > 0.03) {
+      const plinthH = 0.55;
+      parent.add(
+        this.makeMesh(
+          new THREE.BoxGeometry(2.45, plinthH, 1.38),
+          this.assets.materials.plazaStone,
+          tx,
+          floorLocalY - plinthH * 0.5,
+          tz,
+          false
+        )
+      );
+      this.addLocalCollider(colGroup, 2.45, plinthH, 1.38, tx, floorLocalY - plinthH * 0.5, tz);
+    }
+
+    // Round cafe tabletop (true adult dining height: 0.75m above patio floor) + pedestal
     const top = new THREE.Mesh(this.unitCyl, this.assets.materials.trimWhite);
-    top.scale.set(0.55, 0.04, 0.55);
-    top.position.set(tx, 0.74, tz);
+    top.scale.set(0.54, 0.04, 0.54);
+    top.position.set(tx, floorLocalY + 0.75, tz);
     top.castShadow = false;
     top.receiveShadow = true;
     parent.add(top);
 
     const leg = new THREE.Mesh(this.unitCyl, this.assets.materials.darkMetal);
-    leg.scale.set(0.04, 0.74, 0.04);
-    leg.position.set(tx, 0.37, tz);
+    leg.scale.set(0.045, 0.74, 0.045);
+    leg.position.set(tx, floorLocalY + 0.37, tz);
     leg.receiveShadow = true;
     parent.add(leg);
 
+    const baseFoot = new THREE.Mesh(this.unitCyl, this.assets.materials.darkMetal);
+    baseFoot.scale.set(0.26, 0.025, 0.26);
+    baseFoot.position.set(tx, floorLocalY + 0.0125, tz);
+    baseFoot.receiveShadow = true;
+    parent.add(baseFoot);
+
     // Patio umbrella
     const pole = new THREE.Mesh(this.unitCyl, this.assets.materials.darkWood);
-    pole.scale.set(0.03, 2.35, 0.03);
-    pole.position.set(tx, 1.18, tz);
+    pole.scale.set(0.03, 2.38, 0.03);
+    pole.position.set(tx, floorLocalY + 1.19, tz);
     pole.receiveShadow = true;
     parent.add(pole);
 
@@ -872,47 +903,48 @@ export class ArchitectureBuilder {
       new THREE.ConeGeometry(1.25, 0.42, 8),
       this.assets.getAwningMaterial(umbrellaColor)
     );
-    canopy.position.set(tx, 2.36, tz);
+    canopy.position.set(tx, floorLocalY + 2.38, tz);
     canopy.castShadow = false;
     canopy.receiveShadow = true;
     parent.add(canopy);
 
-    // Two realistic café bistro chairs flanking the table (interactive seats!)
+    // Two realistic adult-scale café bistro chairs flanking the table (seat top = patioWorldY + 0.47m!)
+    const seatHeight = 0.47;
     parent.updateMatrixWorld(true);
     for (const side of [-1, 1]) {
-      const cx = tx + side * 0.76;
-      // Varnished wooden chair seat
+      const cx = tx + side * 0.80;
+      // Varnished wooden chair seat (top face at floorLocalY + 0.47m)
       parent.add(
         this.makeMesh(
-          new THREE.BoxGeometry(0.44, 0.045, 0.44),
+          new THREE.BoxGeometry(0.45, 0.044, 0.45),
           this.assets.materials.darkWood,
           cx,
-          0.45,
+          floorLocalY + seatHeight - 0.022,
           tz,
           false
         )
       );
-      // Angled slatted metal/wood backrest on outer edge facing the table
+      // Angled metal/wood backrest rising from seat to +0.91m
       const backMesh = this.makeMesh(
-        new THREE.BoxGeometry(0.04, 0.44, 0.42),
+        new THREE.BoxGeometry(0.04, 0.45, 0.43),
         this.assets.materials.darkMetal,
         cx + side * 0.21,
-        0.69,
+        floorLocalY + seatHeight + 0.22,
         tz,
         false
       );
       backMesh.rotation.z = -side * 0.1;
       parent.add(backMesh);
 
-      // 4 slim dark-metal legs
+      // 4 slim dark-metal legs resting cleanly on floorLocalY
       for (const lx of [-0.17, 0.17]) {
         for (const lz of [-0.17, 0.17]) {
           parent.add(
             this.makeMesh(
-              new THREE.BoxGeometry(0.035, 0.44, 0.035),
+              new THREE.BoxGeometry(0.035, seatHeight - 0.03, 0.035),
               this.assets.materials.darkMetal,
               cx + lx,
-              0.22,
+              floorLocalY + (seatHeight - 0.03) * 0.5,
               tz + lz,
               false
             )
@@ -920,12 +952,22 @@ export class ArchitectureBuilder {
         }
       }
 
-      // Compute world-space seat & safe stand-up coordinates for interactive sitting
-      const seatWorld = new THREE.Vector3(cx, 0.46, tz).applyMatrix4(parent.matrixWorld);
-      // Safe clear stand-up spot just outside the patio pair toward the street (+Z local)
-      const standWorld = new THREE.Vector3(cx + side * 0.28, 0.0, tz + 0.88).applyMatrix4(
+      // Exact world-space seat top surface (patioWorldY + 0.47m — zero ground sinking!)
+      const seatWorld = new THREE.Vector3(cx, floorLocalY + seatHeight, tz).applyMatrix4(
         parent.matrixWorld
       );
+      seatWorld.y = patioWorldY + seatHeight;
+
+      // Safe clear stand-up spot outside the table/chair footprint toward the open sidewalk (+Z local)
+      const standWorld = new THREE.Vector3(cx + side * 0.18, floorLocalY, tz + 1.05).applyMatrix4(
+        parent.matrixWorld
+      );
+      standWorld.y = Math.max(
+        patioWorldY,
+        getTerrainHeight(standWorld.x, standWorld.z),
+        getTownProfileY(standWorld.z) + 0.16
+      );
+
       // Local facing direction looks inward toward the bistro table (-side along local X)
       const localFacingYaw = side > 0 ? -Math.PI * 0.5 : Math.PI * 0.5;
       const worldFacingYaw = parent.rotation.y + localFacingYaw;
@@ -936,12 +978,13 @@ export class ArchitectureBuilder {
         seatPos: seatWorld,
         standPos: standWorld,
         facingYaw: worldFacingYaw,
-        seatHeight: 0.46,
+        seatHeight,
         kind: 'chair',
       });
     }
 
-    this.addLocalCollider(colGroup, 1.35, 1.2, 0.95, tx, 0.6, tz);
+    // Compact central table pedestal collider so standing up from chairs never snags on Octree
+    this.addLocalCollider(colGroup, 0.92, 1.15, 0.88, tx, floorLocalY + 0.58, tz);
   }
 
   private buildYardPerimeter(

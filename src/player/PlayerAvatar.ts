@@ -23,6 +23,8 @@ export class PlayerAvatar {
   private glbLoaded = false;
   private glbRoot: THREE.Object3D | null = null;
   private glbRestY = 0;
+  private glbLeftArmRestAbduction = 0.72; // Dynamically measured from GLB bind pose!
+  private glbRightArmRestAbduction = 0.72;
   private bones = new Map<string, BoneRestData>();
   private hipsBone: THREE.Bone | null = null;
   private hipsRestPos = new THREE.Vector3();
@@ -35,6 +37,10 @@ export class PlayerAvatar {
   private readonly tmpEuler = new THREE.Euler();
   private readonly tmpCharQuat = new THREE.Quaternion();
   private readonly tmpDeltaLocal = new THREE.Quaternion();
+  private readonly tmpLeftArmQ = new THREE.Quaternion();
+  private readonly tmpRightArmQ = new THREE.Quaternion();
+  private readonly tmpInvParentQ = new THREE.Quaternion();
+  private readonly tmpCompensatedQ = new THREE.Quaternion();
 
   constructor(scene: THREE.Scene, assets: AssetManager, initialYaw = 0) {
     this.currentYaw = initialYaw;
@@ -150,6 +156,28 @@ export class PlayerAvatar {
       }
     });
 
+    // Measure exact rest-pose arm abduction angle from vertical (-Y) so idle arms ALWAYS hang naturally!
+    const lArm = this.bones.get('LeftArm')?.bone;
+    const lFore = this.bones.get('LeftForeArm')?.bone;
+    const rArm = this.bones.get('RightArm')?.bone;
+    const rFore = this.bones.get('RightForeArm')?.bone;
+    if (lArm && lFore) {
+      const p0 = new THREE.Vector3();
+      const p1 = new THREE.Vector3();
+      lArm.getWorldPosition(p0);
+      lFore.getWorldPosition(p1);
+      const v = p1.sub(p0);
+      this.glbLeftArmRestAbduction = THREE.MathUtils.clamp(Math.atan2(Math.abs(v.x), -v.y), 0.15, 1.55);
+    }
+    if (rArm && rFore) {
+      const p0 = new THREE.Vector3();
+      const p1 = new THREE.Vector3();
+      rArm.getWorldPosition(p0);
+      rFore.getWorldPosition(p1);
+      const v = p1.sub(p0);
+      this.glbRightArmRestAbduction = THREE.MathUtils.clamp(Math.atan2(Math.abs(v.x), -v.y), 0.15, 1.55);
+    }
+
     this.root.position.copy(savedRootPos);
     this.root.rotation.y = savedRootRot;
     this.root.remove(this.fallbackGroup);
@@ -161,14 +189,51 @@ export class PlayerAvatar {
    * Apply character-space rotation (X=pitch, Y=yaw, Z=roll) cleanly regardless of bone local roll!
    * q_local = q_rest * inv(R_bone_rest) * Q_char * R_bone_rest
    */
-  private applyCharSpaceBoneRot(name: string, rx: number, ry: number, rz: number): void {
+  private applyCharSpaceBoneRot(
+    name: string,
+    rx: number,
+    ry: number,
+    rz: number,
+    order: THREE.EulerOrder = 'XYZ',
+    outCharQuat?: THREE.Quaternion
+  ): void {
     const entry = this.bones.get(name);
     if (!entry) return;
-    this.tmpEuler.set(rx, ry, rz, 'XYZ');
+    this.tmpEuler.set(rx, ry, rz, order);
     this.tmpCharQuat.setFromEuler(this.tmpEuler);
+    if (outCharQuat) outCharQuat.copy(this.tmpCharQuat);
     this.tmpDeltaLocal
       .copy(entry.restWorldQuatInv)
       .multiply(this.tmpCharQuat)
+      .multiply(entry.restWorldQuat);
+    entry.bone.quaternion.copy(entry.restLocalQuat).multiply(this.tmpDeltaLocal);
+  }
+
+  /**
+   * Apply a TRUE character-space rotation to a child bone (e.g. ForeArm) AFTER its parent (Arm)
+   * was rotated by parentCharQuat, so bending elbows forward (-X) NEVER skews sideways!
+   * Q_effective = inv(Q_parent) * Q_target_char * Q_parent
+   */
+  private applyChildCharSpaceBoneRot(
+    name: string,
+    parentCharQuat: THREE.Quaternion,
+    rx: number,
+    ry: number,
+    rz: number,
+    order: THREE.EulerOrder = 'YXZ'
+  ): void {
+    const entry = this.bones.get(name);
+    if (!entry) return;
+    this.tmpEuler.set(rx, ry, rz, order);
+    this.tmpCharQuat.setFromEuler(this.tmpEuler);
+    this.tmpInvParentQ.copy(parentCharQuat).invert();
+    this.tmpCompensatedQ
+      .copy(this.tmpInvParentQ)
+      .multiply(this.tmpCharQuat)
+      .multiply(parentCharQuat);
+    this.tmpDeltaLocal
+      .copy(entry.restWorldQuatInv)
+      .multiply(this.tmpCompensatedQ)
       .multiply(entry.restWorldQuat);
     entry.bone.quaternion.copy(entry.restLocalQuat).multiply(this.tmpDeltaLocal);
   }
@@ -182,13 +247,13 @@ export class PlayerAvatar {
     const sinP = Math.sin(p);
     const cosP = Math.cos(p);
 
-    // Subtle idle breathing (calm & slow while sitting)
+    // Subtle idle breathing (calm & slow while standing or sitting)
     const idleBreath = Math.sin(p * 0.95) * (1 - walkW * 0.6);
 
-    // Position pelvis cleanly on top of the bench wooden slats with knees clear of the front edge
+    // Position pelvis cleanly ON TOP of seat surface (0.45m-0.47m) so feet rest flat on floor (zero ground sinking!)
     if (this.glbRoot) {
-      this.glbRoot.position.y = this.glbRestY - 0.34 * sitW;
-      this.glbRoot.position.z = 0.08 * sitW;
+      this.glbRoot.position.y = this.glbRestY - 0.35 * sitW;
+      this.glbRoot.position.z = 0.06 * sitW;
     }
 
     // Hips subtle vertical bounce during walk/run (0 when seated)
@@ -202,32 +267,32 @@ export class PlayerAvatar {
     }
 
     // Torso: slight forward lean when running, relaxed gentle recline against backrest when seated
-    const walkTorsoLean = 0.04 * walkW + 0.16 * runW + idleBreath * 0.015;
-    const sitTorsoLean = -0.14 + idleBreath * 0.012;
+    const walkTorsoLean = 0.04 * walkW + 0.16 * runW + idleBreath * 0.014;
+    const sitTorsoLean = -0.10 + idleBreath * 0.012;
     const torsoLean = THREE.MathUtils.lerp(walkTorsoLean, sitTorsoLean, sitW);
     const torsoYaw = sinP * (0.055 * walkW + 0.08 * runW) * (1 - sitW);
-    const sitHeadScan = Math.sin(p * 0.32) * 0.07 * sitW;
+    const sitHeadScan = Math.sin(p * 0.32) * 0.06 * sitW;
 
     this.applyCharSpaceBoneRot('Spine', torsoLean * 0.5, torsoYaw * 0.5, 0);
     this.applyCharSpaceBoneRot('Spine1', torsoLean * 0.5, torsoYaw * 0.5, 0);
     this.applyCharSpaceBoneRot(
       'Head',
-      THREE.MathUtils.lerp(-torsoLean * 0.35, 0.06, sitW),
+      THREE.MathUtils.lerp(-torsoLean * 0.35, 0.05, sitW),
       -torsoYaw * 0.45 + sitHeadScan,
-      Math.sin(p * 0.5) * 0.015
+      Math.sin(p * 0.5) * 0.012
     );
 
     // Legs: Negative X swings thigh FORWARD (+Z); Positive X bends knee BACKWARD (-Z)
     const strideAmp = THREE.MathUtils.lerp(0.46, 0.78, runW) * walkW;
-    const leftThighX = THREE.MathUtils.lerp(-sinP * strideAmp, -1.48, sitW);
-    const rightThighX = THREE.MathUtils.lerp(sinP * strideAmp, -1.48, sitW);
-    const thighSplayY = 0.06 * sitW;
-    const thighSplayZ = 0.04 * sitW;
+    const leftThighX = THREE.MathUtils.lerp(-sinP * strideAmp, -1.50, sitW);
+    const rightThighX = THREE.MathUtils.lerp(sinP * strideAmp, -1.50, sitW);
+    const thighSplayY = 0.05 * sitW;
+    const thighSplayZ = 0.03 * sitW;
 
     const leftKneeWalk = Math.max(0, cosP) * THREE.MathUtils.lerp(0.68, 1.18, runW) * walkW + 0.03;
     const rightKneeWalk = Math.max(0, -cosP) * THREE.MathUtils.lerp(0.68, 1.18, runW) * walkW + 0.03;
-    const leftKneeX = THREE.MathUtils.lerp(leftKneeWalk, 1.42, sitW);
-    const rightKneeX = THREE.MathUtils.lerp(rightKneeWalk, 1.42, sitW);
+    const leftKneeX = THREE.MathUtils.lerp(leftKneeWalk, 1.48, sitW);
+    const rightKneeX = THREE.MathUtils.lerp(rightKneeWalk, 1.48, sitW);
 
     this.applyCharSpaceBoneRot('LeftUpLeg', leftThighX, thighSplayY, thighSplayZ);
     this.applyCharSpaceBoneRot('RightUpLeg', rightThighX, -thighSplayY, -thighSplayZ);
@@ -235,32 +300,79 @@ export class PlayerAvatar {
     this.applyCharSpaceBoneRot('RightLeg', rightKneeX, 0, 0);
     this.applyCharSpaceBoneRot(
       'LeftFoot',
-      THREE.MathUtils.lerp(-leftThighX * 0.35 - leftKneeWalk * 0.25, 0.08, sitW),
+      THREE.MathUtils.lerp(-leftThighX * 0.35 - leftKneeWalk * 0.25, 0.04, sitW),
       0,
       0
     );
     this.applyCharSpaceBoneRot(
       'RightFoot',
-      THREE.MathUtils.lerp(-rightThighX * 0.35 - rightKneeWalk * 0.25, 0.08, sitW),
+      THREE.MathUtils.lerp(-rightThighX * 0.35 - rightKneeWalk * 0.25, 0.04, sitW),
       0,
       0
     );
 
-    // Arms: tucked comfortably at sides with forearms resting naturally on lap/thighs when seated
-    const armSwingAmp = THREE.MathUtils.lerp(0.34, 0.68, runW) * walkW;
-    const leftArmX = THREE.MathUtils.lerp(sinP * armSwingAmp + idleBreath * 0.02, -0.18, sitW);
-    const rightArmX = THREE.MathUtils.lerp(-sinP * armSwingAmp - idleBreath * 0.02, -0.18, sitW);
+    // ANATOMICALLY NATURAL ARMS (eliminates stiff plastic A-pose doll arms!):
+    // Target angle from vertical -Y: ~5° (0.085 rad) standing idle, ~6.5° walking, ~7.5° sitting
+    const targetSideGap = THREE.MathUtils.lerp(
+      THREE.MathUtils.lerp(0.085, 0.115, walkW),
+      0.13,
+      sitW
+    );
+    const leftDropZ = -(this.glbLeftArmRestAbduction - targetSideGap);
+    const rightDropZ = this.glbRightArmRestAbduction - targetSideGap;
 
-    const baseElbow = THREE.MathUtils.lerp(0.14, 0.85, runW) * walkW + 0.08;
-    const leftElbowWalk = -(baseElbow + Math.max(0, -sinP) * 0.28 * walkW);
-    const rightElbowWalk = -(baseElbow + Math.max(0, sinP) * 0.28 * walkW);
-    const leftElbowX = THREE.MathUtils.lerp(leftElbowWalk, -0.96, sitW);
-    const rightElbowX = THREE.MathUtils.lerp(rightElbowWalk, -0.96, sitW);
+    // Upper arms hang down along ribcage (slight forward angle when sitting so elbows sit beside hips)
+    const armSwingAmp = THREE.MathUtils.lerp(0.36, 0.72, runW) * walkW;
+    const idleShoulderX = 0.03 + idleBreath * 0.018;
+    const sitShoulderX = -0.10;
+    const leftArmX = THREE.MathUtils.lerp(idleShoulderX + sinP * armSwingAmp, sitShoulderX, sitW);
+    const rightArmX = THREE.MathUtils.lerp(idleShoulderX - sinP * armSwingAmp, sitShoulderX, sitW);
 
-    this.applyCharSpaceBoneRot('LeftArm', leftArmX, 0.04 * sitW, THREE.MathUtils.lerp(-0.32, -0.52, sitW));
-    this.applyCharSpaceBoneRot('RightArm', rightArmX, -0.04 * sitW, THREE.MathUtils.lerp(0.32, 0.52, sitW));
-    this.applyCharSpaceBoneRot('LeftForeArm', leftElbowX, -0.26 * sitW, 0);
-    this.applyCharSpaceBoneRot('RightForeArm', rightElbowX, 0.26 * sitW, 0);
+    this.applyCharSpaceBoneRot('LeftArm', leftArmX, 0, leftDropZ, 'XYZ', this.tmpLeftArmQ);
+    this.applyCharSpaceBoneRot('RightArm', rightArmX, 0, rightDropZ, 'XYZ', this.tmpRightArmQ);
+
+    // Dynamic human elbow bend in TRUE character space (compensated for parent Arm drop!):
+    // - Standing idle: relaxed 13° (-0.23 rad) forward bend beside hips
+    // - Walking/Running: 16° (-0.28 rad) backswing -> 38°–56° (-0.66..-0.98 rad) forward upswing
+    // - Sitting: ~80° (-1.38 rad) forward bend + slight inward yaw onto lap/thighs with palms gently down!
+    const idleElbowX = -0.23;
+    const leftUpswing = Math.max(0, -sinP);
+    const rightUpswing = Math.max(0, sinP);
+    const maxFlex = THREE.MathUtils.lerp(0.45, 0.78, runW);
+    const walkLeftElbowX = -(0.26 + leftUpswing * maxFlex * walkW);
+    const walkRightElbowX = -(0.26 + rightUpswing * maxFlex * walkW);
+    const standOrWalkLeftElbow = THREE.MathUtils.lerp(idleElbowX, walkLeftElbowX, walkW);
+    const standOrWalkRightElbow = THREE.MathUtils.lerp(idleElbowX, walkRightElbowX, walkW);
+
+    const sitElbowX = -1.10;
+    const leftElbowX = THREE.MathUtils.lerp(standOrWalkLeftElbow, sitElbowX, sitW);
+    const rightElbowX = THREE.MathUtils.lerp(standOrWalkRightElbow, sitElbowX, sitW);
+
+    // In YXZ order: pitch forward (-X) first, then yaw INWARD toward lap (-Y for Left arm at +X, +Y for Right arm at -X)!
+    const leftForeYaw = -0.26 * sitW;
+    const rightForeYaw = 0.26 * sitW;
+    // Gentle forearm pronation so palms rest downward onto the thighs when sitting
+    const leftForeRoll = 0.78 * sitW;
+    const rightForeRoll = -0.78 * sitW;
+
+    this.applyChildCharSpaceBoneRot(
+      'LeftForeArm',
+      this.tmpLeftArmQ,
+      leftElbowX,
+      leftForeYaw,
+      leftForeRoll,
+      'YXZ'
+    );
+    this.applyChildCharSpaceBoneRot(
+      'RightForeArm',
+      this.tmpRightArmQ,
+      rightElbowX,
+      rightForeYaw,
+      rightForeRoll,
+      'YXZ'
+    );
+    this.applyChildCharSpaceBoneRot('LeftHand', this.tmpLeftArmQ, 0.16 * sitW, 0, 0, 'YXZ');
+    this.applyChildCharSpaceBoneRot('RightHand', this.tmpRightArmQ, 0.16 * sitW, 0, 0, 'YXZ');
   }
 
   private animateFallbackHuman(walkW: number, runW: number, sitW: number): void {
