@@ -22,7 +22,10 @@ import {
   isSeawallOpening,
 } from './TerrainElevation';
 
-const LAMP_POINT_LIGHT_POOL = 3;
+const LAMP_POINT_LIGHT_POOL = 6;
+const LAMP_ENTER_RADIUS = 24.5;
+const LAMP_EXIT_RADIUS = 28.5;
+const LAMP_FADE_START = 13.0;
 
 export class CoastalEnvironment {
   public readonly visualGroup = new THREE.Group();
@@ -46,9 +49,10 @@ export class CoastalEnvironment {
   private shorelineFoamMesh!: THREE.Mesh;
   private elapsed = 0;
 
-  // Zero-GC scratch slots for finding top-3 closest streetlamps
-  private readonly bestIdx = [-1, -1, -1];
-  private readonly bestDistSq = [Infinity, Infinity, Infinity];
+  // Smooth distance-hysteresis PointLight pool slots (zero snapping, zero GC!)
+  private readonly slotLampIdx = new Int16Array(LAMP_POINT_LIGHT_POOL).fill(-1);
+  private readonly slotAlpha = new Float32Array(LAMP_POINT_LIGHT_POOL);
+  private readonly slotReleasing = new Uint8Array(LAMP_POINT_LIGHT_POOL);
 
   constructor(scene: THREE.Scene, assets: AssetManager) {
     this.assets = assets;
@@ -56,9 +60,9 @@ export class CoastalEnvironment {
     this.visualGroup.updateMatrix();
     scene.add(this.visualGroup);
 
-    // Strictly 3 dynamic PointLights assigned to the 3 nearest streetlamps at night
+    // 6 non-shadow-casting pooled PointLights with smooth distance-hysteresis fading at night
     for (let i = 0; i < LAMP_POINT_LIGHT_POOL; i++) {
-      const pl = new THREE.PointLight(0xffbd6b, 0, 24, 1.65);
+      const pl = new THREE.PointLight(0xffbe6e, 0, 26, 1.6);
       pl.castShadow = false;
       scene.add(pl);
       this.activeLampPointLights.push(pl);
@@ -161,75 +165,168 @@ export class CoastalEnvironment {
       const surge = Math.sin(this.elapsed * 0.95) * 0.85 + Math.sin(this.elapsed * 1.7) * 0.3;
       const newZ = WATERLINE_Z - 0.6 + surge;
       this.shorelineFoamMesh.position.z = newZ;
-      this.shorelineFoamMesh.position.y = Math.max(0.03, getTownProfileY(newZ) + 0.035);
+      this.shorelineFoamMesh.position.y = Math.max(0.055, getTownProfileY(newZ) + 0.055);
       const foamMat = this.shorelineFoamMesh.material as THREE.MeshBasicMaterial;
       const pulse = 0.48 + Math.sin(this.elapsed * 0.95 + 0.7) * 0.22 + windStrength * 0.18;
       foamMat.opacity = THREE.MathUtils.clamp(pulse * (1.0 - nightFactor * 0.45), 0.16, 0.85);
       this.assets.shorelineFoamTexture.offset.x = this.elapsed * 0.018;
     }
 
-    // 4. Zero-GC Top-3 nearest streetlamp PointLight assignment + daytime halo/pool culling
+    // 4. Smooth Distance-Hysteresis 6-Light Night Pool (100% steady, zero popping/flickering!)
     const lampsOn = nightFactor > 0.02;
     if (this.lampHalosInst) this.lampHalosInst.visible = lampsOn;
     if (this.lampPoolsInst) this.lampPoolsInst.visible = lampsOn;
 
     if (!lampsOn) {
-      for (let i = 0; i < LAMP_POINT_LIGHT_POOL; i++) {
-        if (this.activeLampPointLights[i].intensity !== 0) {
-          this.activeLampPointLights[i].intensity = 0;
+      for (let s = 0; s < LAMP_POINT_LIGHT_POOL; s++) {
+        this.slotLampIdx[s] = -1;
+        this.slotAlpha[s] = 0;
+        this.slotReleasing[s] = 0;
+        if (this.activeLampPointLights[s].intensity !== 0) {
+          this.activeLampPointLights[s].intensity = 0;
         }
       }
       return;
     }
 
-    this.bestIdx[0] = this.bestIdx[1] = this.bestIdx[2] = -1;
-    this.bestDistSq[0] = this.bestDistSq[1] = this.bestDistSq[2] = Infinity;
-
     const px = playerPos.x;
-    const py = playerPos.y;
     const pz = playerPos.z;
+    const fadeStep = dt * 2.4;
 
-    for (let i = 0; i < this.lampPositions.length; i++) {
-      const lp = this.lampPositions[i];
-      const dx = lp.x - px;
-      const dy = lp.y - py;
-      const dz = lp.z - pz;
-      const dSq = dx * dx + dy * dy + dz * dz;
+    // 4a. Update existing slots: fade smoothly with distance & release only once intensity reaches 0
+    for (let s = 0; s < LAMP_POINT_LIGHT_POOL; s++) {
+      const lIdx = this.slotLampIdx[s];
+      if (lIdx < 0) continue;
 
-      if (dSq < this.bestDistSq[0]) {
-        this.bestDistSq[2] = this.bestDistSq[1];
-        this.bestIdx[2] = this.bestIdx[1];
-        this.bestDistSq[1] = this.bestDistSq[0];
-        this.bestIdx[1] = this.bestIdx[0];
-        this.bestDistSq[0] = dSq;
-        this.bestIdx[0] = i;
-      } else if (dSq < this.bestDistSq[1]) {
-        this.bestDistSq[2] = this.bestDistSq[1];
-        this.bestIdx[2] = this.bestIdx[1];
-        this.bestDistSq[1] = dSq;
-        this.bestIdx[1] = i;
-      } else if (dSq < this.bestDistSq[2]) {
-        this.bestDistSq[2] = dSq;
-        this.bestIdx[2] = i;
+      const lp = this.lampPositions[lIdx];
+      const dist = Math.hypot(lp.x - px, lp.z - pz);
+
+      if (dist >= LAMP_EXIT_RADIUS) {
+        // Radial smoothstep is already 0.0 at EXIT_RADIUS -> safe, invisible release!
+        this.slotLampIdx[s] = -1;
+        this.slotAlpha[s] = 0;
+        this.slotReleasing[s] = 0;
+        this.activeLampPointLights[s].intensity = 0;
+        continue;
+      }
+
+      if (this.slotReleasing[s]) {
+        this.slotAlpha[s] = Math.max(0, this.slotAlpha[s] - fadeStep);
+        if (this.slotAlpha[s] <= 0.002) {
+          this.slotLampIdx[s] = -1;
+          this.slotAlpha[s] = 0;
+          this.slotReleasing[s] = 0;
+          this.activeLampPointLights[s].intensity = 0;
+          continue;
+        }
+      } else {
+        this.slotAlpha[s] = Math.min(1, this.slotAlpha[s] + fadeStep);
+      }
+
+      const radial = 1.0 - THREE.MathUtils.smoothstep(dist, LAMP_FADE_START, LAMP_EXIT_RADIUS);
+      this.activeLampPointLights[s].intensity = nightFactor * 26.0 * this.slotAlpha[s] * radial;
+    }
+
+    // 4b. Assign any free slots to the closest unassigned lamp within ENTER_RADIUS (fading UP from 0)
+    for (let s = 0; s < LAMP_POINT_LIGHT_POOL; s++) {
+      if (this.slotLampIdx[s] >= 0) continue;
+
+      let bestLamp = -1;
+      let bestDist = LAMP_ENTER_RADIUS;
+      for (let i = 0; i < this.lampPositions.length; i++) {
+        // Skip lamps already owned by another slot
+        let owned = false;
+        for (let k = 0; k < LAMP_POINT_LIGHT_POOL; k++) {
+          if (this.slotLampIdx[k] === i) {
+            owned = true;
+            break;
+          }
+        }
+        if (owned) continue;
+
+        const lp = this.lampPositions[i];
+        const dist = Math.hypot(lp.x - px, lp.z - pz);
+        if (dist < bestDist) {
+          bestDist = dist;
+          bestLamp = i;
+        }
+      }
+
+      if (bestLamp >= 0) {
+        this.slotLampIdx[s] = bestLamp;
+        this.slotAlpha[s] = 0.0;
+        this.slotReleasing[s] = 0;
+        const lp = this.lampPositions[bestLamp];
+        this.activeLampPointLights[s].position.set(lp.x, lp.y - 0.25, lp.z);
+        this.activeLampPointLights[s].intensity = 0;
       }
     }
 
-    const intensity = nightFactor * 26.0;
-    for (let i = 0; i < LAMP_POINT_LIGHT_POOL; i++) {
-      const pl = this.activeLampPointLights[i];
-      const idx = this.bestIdx[i];
-      if (idx >= 0) {
-        const lp = this.lampPositions[idx];
-        pl.position.set(lp.x, lp.y - 0.25, lp.z);
-        pl.intensity = intensity;
-      } else {
-        pl.intensity = 0;
+    // 4c. If pool is full and a closer lamp entered by >= 3.5m margin, smoothly fade out farthest slot first
+    let anyFreeOrReleasing = false;
+    let farthestSlot = -1;
+    let farthestDist = -1;
+    for (let s = 0; s < LAMP_POINT_LIGHT_POOL; s++) {
+      if (this.slotLampIdx[s] < 0 || this.slotReleasing[s]) {
+        anyFreeOrReleasing = true;
+        break;
+      }
+      const lp = this.lampPositions[this.slotLampIdx[s]];
+      const dist = Math.hypot(lp.x - px, lp.z - pz);
+      if (dist > farthestDist) {
+        farthestDist = dist;
+        farthestSlot = s;
+      }
+    }
+
+    if (!anyFreeOrReleasing && farthestSlot >= 0) {
+      let closestUnassignedDist = LAMP_ENTER_RADIUS;
+      for (let i = 0; i < this.lampPositions.length; i++) {
+        let owned = false;
+        for (let k = 0; k < LAMP_POINT_LIGHT_POOL; k++) {
+          if (this.slotLampIdx[k] === i) {
+            owned = true;
+            break;
+          }
+        }
+        if (owned) continue;
+        const lp = this.lampPositions[i];
+        const dist = Math.hypot(lp.x - px, lp.z - pz);
+        if (dist < closestUnassignedDist) closestUnassignedDist = dist;
+      }
+      if (closestUnassignedDist < farthestDist - 3.5) {
+        this.slotReleasing[farthestSlot] = 1;
       }
     }
   }
 
+  public getLampPoolDebugState(): Array<{
+    slot: number;
+    lampIdx: number;
+    alpha: number;
+    releasing: boolean;
+    intensity: number;
+    x: number;
+    z: number;
+  }> {
+    const out = [];
+    for (let s = 0; s < LAMP_POINT_LIGHT_POOL; s++) {
+      const light = this.activeLampPointLights[s];
+      out.push({
+        slot: s,
+        lampIdx: this.slotLampIdx[s],
+        alpha: Number(this.slotAlpha[s].toFixed(3)),
+        releasing: this.slotReleasing[s] === 1,
+        intensity: Number(light.intensity.toFixed(3)),
+        x: Number(light.position.x.toFixed(2)),
+        z: Number(light.position.z.toFixed(2)),
+      });
+    }
+    return out;
+  }
+
   private createThrottledReflectiveWater(): void {
-    const waterGeo = new THREE.PlaneGeometry(4600, 4600);
+    const waterGeo = new THREE.PlaneGeometry(2600, 2600);
     const water = new Water(waterGeo, {
       textureWidth: 256,
       textureHeight: 256,
@@ -241,7 +338,7 @@ export class CoastalEnvironment {
       fog: true,
     });
     water.rotation.x = -Math.PI * 0.5;
-    water.position.set(0, 0.0, 2348.0);
+    water.position.set(0, 0.0, 1348.0);
     water.castShadow = false;
     water.receiveShadow = false;
     water.matrixAutoUpdate = false;
@@ -326,7 +423,7 @@ export class CoastalEnvironment {
       const x = wPos.getX(i);
       const z = wPos.getZ(i) + 58.0;
       wPos.setZ(i, z);
-      wPos.setY(i, getTerrainHeight(x, z) + 0.015);
+      wPos.setY(i, getTerrainHeight(x, z) + 0.045);
     }
     wetGeo.computeVertexNormals();
     const wetMesh = new THREE.Mesh(wetGeo, this.assets.materials.sandWet);
@@ -342,9 +439,12 @@ export class CoastalEnvironment {
       transparent: true,
       opacity: 0.65,
       depthWrite: false,
+      polygonOffset: true,
+      polygonOffsetFactor: -2,
+      polygonOffsetUnits: -2,
     });
     this.shorelineFoamMesh = new THREE.Mesh(foamGeo, foamMat);
-    this.shorelineFoamMesh.position.set(0, 0.05, WATERLINE_Z - 0.5);
+    this.shorelineFoamMesh.position.set(0, 0.06, WATERLINE_Z - 0.5);
     this.shorelineFoamMesh.castShadow = false;
     this.shorelineFoamMesh.receiveShadow = false;
     this.visualGroup.add(this.shorelineFoamMesh);
@@ -406,7 +506,7 @@ export class CoastalEnvironment {
           const dz = dp.getZ(i) + z;
           dp.setZ(i, dz);
           dp.setX(i, dp.getX(i) + centerX);
-          dp.setY(i, getTownProfileY(dz) + 0.045);
+          dp.setY(i, getTownProfileY(dz) + 0.072);
         }
         dashGeo.computeVertexNormals();
         const dash = new THREE.Mesh(dashGeo, this.assets.materials.roadYellowMarking);
@@ -505,15 +605,21 @@ export class CoastalEnvironment {
     isMainStreet: boolean
   ): void {
     const baseY = getTownProfileY(centerZ);
-    const totalLen = xEnd - xStart;
 
-    const roadGeo = new THREE.PlaneGeometry(totalLen, roadWidth);
-    roadGeo.rotateX(-Math.PI * 0.5);
-    const roadMesh = new THREE.Mesh(roadGeo, this.assets.materials.asphalt);
-    roadMesh.position.set((xStart + xEnd) * 0.5, baseY + 0.032, centerZ);
-    roadMesh.castShadow = false;
-    roadMesh.receiveShadow = true;
-    this.staticBuildGroup.add(roadMesh);
+    // Segment EW asphalt cleanly between NS roads so zero asphalt triangles overlap at intersections!
+    const roadCuts = [xStart, -55.7, -48.3, -4.5, 4.5, 48.3, 55.7, xEnd];
+    for (let i = 0; i < roadCuts.length; i += 2) {
+      const xa = roadCuts[i];
+      const xb = roadCuts[i + 1];
+      if (xb - xa < 0.5) continue;
+      const segGeo = new THREE.PlaneGeometry(xb - xa, roadWidth);
+      segGeo.rotateX(-Math.PI * 0.5);
+      const segMesh = new THREE.Mesh(segGeo, this.assets.materials.asphalt);
+      segMesh.position.set((xa + xb) * 0.5, baseY + 0.03, centerZ);
+      segMesh.castShadow = false;
+      segMesh.receiveShadow = true;
+      this.staticBuildGroup.add(segMesh);
+    }
 
     for (let x = xStart + 4; x < xEnd - 4; x += 4.4) {
       if (nsCrossingsX.some((cx) => Math.abs(x - cx) < 6.8)) continue;
@@ -522,7 +628,7 @@ export class CoastalEnvironment {
         isMainStreet ? this.assets.materials.roadYellowMarking : this.assets.materials.roadMarking
       );
       dash.rotation.x = -Math.PI * 0.5;
-      dash.position.set(x, baseY + 0.046, centerZ);
+      dash.position.set(x, baseY + 0.072, centerZ);
       dash.castShadow = false;
       dash.receiveShadow = true;
       this.staticBuildGroup.add(dash);
@@ -558,7 +664,7 @@ export class CoastalEnvironment {
       const offset = startOffset + i * 0.95;
       const x = verticalStripes ? cx : cx + offset;
       const z = verticalStripes ? cz + offset : cz;
-      const y = getTownProfileY(z) + 0.048;
+      const y = getTownProfileY(z) + 0.072;
       const w = verticalStripes ? 2.4 : 0.46;
       const d = verticalStripes ? 0.46 : 2.4;
       const stripe = new THREE.Mesh(
@@ -592,12 +698,13 @@ export class CoastalEnvironment {
       this.addBoxCollider((xa + xb) * 0.5, promY + 0.02, promCenterZ, w, 0.14, promDepth);
     }
 
+    // Compass rings cleanly raised 0.038m proud of plaza stone deck (promY + 0.09) -> zero Z-fighting!
     const ringOuter = new THREE.Mesh(
       new THREE.RingGeometry(4.2, 4.65, 36),
       this.assets.materials.darkMetal
     );
     ringOuter.rotation.x = -Math.PI * 0.5;
-    ringOuter.position.set(0, promY + 0.095, 32.0);
+    ringOuter.position.set(0, promY + 0.128, 32.0);
     ringOuter.castShadow = false;
     ringOuter.receiveShadow = true;
     this.staticBuildGroup.add(ringOuter);
@@ -607,7 +714,7 @@ export class CoastalEnvironment {
       this.assets.materials.seawallStone
     );
     ringInner.rotation.x = -Math.PI * 0.5;
-    ringInner.position.set(0, promY + 0.095, 32.0);
+    ringInner.position.set(0, promY + 0.128, 32.0);
     ringInner.castShadow = false;
     ringInner.receiveShadow = true;
     this.staticBuildGroup.add(ringInner);
@@ -1091,18 +1198,25 @@ export class CoastalEnvironment {
     h1.dispose();
     h2.dispose();
 
-    // 4. Ground warm light pool template -> 1 InstancedMesh!
-    const poolGeo = new THREE.PlaneGeometry(7.2, 7.2);
+    // 4. Static warm ground light-pool decal beneath EVERY streetlamp (raised 0.035m above exact deck/sidewalk!)
+    const poolGeo = new THREE.PlaneGeometry(7.6, 7.6);
     poolGeo.rotateX(-Math.PI * 0.5);
-    poolGeo.translate(0, 0.04, 0);
 
     const matrices: THREE.Matrix4[] = [];
+    const poolMatrices: THREE.Matrix4[] = [];
     for (const [lx, lz] of lampCoords) {
-      const ly = lz > SEAWALL_Z ? PIER_SPEC.deckY : getTownProfileY(lz) + 0.14;
-      const m = new THREE.Matrix4().makeTranslation(lx, ly, lz);
-      matrices.push(m);
-      this.lampPositions.push(new THREE.Vector3(lx, ly + lanternY, lz));
-      this.addBoxCollider(lx, ly + 1.8, lz, 0.36, 3.6, 0.36);
+      const onPier = lz > SEAWALL_Z;
+      const onPromenade = lz >= PROMENADE_START_Z && lz <= SEAWALL_Z;
+      const surfaceY = onPier
+        ? PIER_SPEC.deckY + 0.08
+        : onPromenade
+          ? 2.69
+          : getTownProfileY(lz) + 0.16;
+
+      matrices.push(new THREE.Matrix4().makeTranslation(lx, surfaceY, lz));
+      poolMatrices.push(new THREE.Matrix4().makeTranslation(lx, surfaceY + 0.035, lz));
+      this.lampPositions.push(new THREE.Vector3(lx, surfaceY + lanternY, lz));
+      this.addBoxCollider(lx, surfaceY + 1.8, lz, 0.36, 3.6, 0.36);
     }
 
     this.visualGroup.add(
@@ -1124,7 +1238,7 @@ export class CoastalEnvironment {
     this.lampPoolsInst = createStaticInstancedMesh(
       poolGeo,
       this.assets.lampPoolMaterial,
-      matrices,
+      poolMatrices,
       false,
       false
     );

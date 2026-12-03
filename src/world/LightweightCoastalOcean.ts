@@ -122,10 +122,10 @@ export class LightweightCoastalOcean {
       `,
     });
 
-    const geo = new THREE.PlaneGeometry(4600, 4600, 1, 1);
+    const geo = new THREE.PlaneGeometry(2600, 2600, 1, 1);
     geo.rotateX(-Math.PI * 0.5);
     this.mesh = new THREE.Mesh(geo, material);
-    this.mesh.position.set(0, 0.0, 2348.0);
+    this.mesh.position.set(0, 0.0, 1348.0);
     this.mesh.castShadow = false;
     this.mesh.receiveShadow = false;
     this.mesh.matrixAutoUpdate = false;

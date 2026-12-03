@@ -1,3 +1,5 @@
+import type { SurfaceType } from '../types';
+
 export interface StaircaseSpec {
   centerX: number;
   width: number;
@@ -103,4 +105,49 @@ export function isSeawallOpening(x: number): boolean {
     return true;
   }
   return false;
+}
+
+/**
+ * Classifies ground material under (x, y, z) for surface-aware footsteps.
+ */
+export function getSurfaceType(x: number, y: number, z: number): SurfaceType {
+  // Wooden ocean pier deck
+  if (
+    z >= PIER_SPEC.zStart &&
+    z <= PIER_SPEC.zEnd + 0.5 &&
+    Math.abs(x - PIER_SPEC.centerX) <= PIER_SPEC.width * 0.5 + 0.3 &&
+    y > 2.0
+  ) {
+    return 'wood';
+  }
+
+  // Sandy shoreline south of seawall
+  if (z > SEAWALL_Z + 0.2 && y < 2.2) {
+    // Stone stairs down to the beach
+    for (const st of BEACH_STAIRS) {
+      if (Math.abs(x - st.centerX) <= st.width * 0.5 + 0.25 && z <= st.zEnd + 0.2) {
+        return 'pavement';
+      }
+    }
+    return 'sand';
+  }
+
+  // Waterfront Promenade: timber boardwalk wings (|x| >= 18) vs central stone plaza (|x| < 18)
+  if (z >= PROMENADE_START_Z && z <= SEAWALL_Z + 0.2) {
+    return Math.abs(x) >= 18.0 ? 'wood' : 'pavement';
+  }
+
+  // Paved streets & sidewalks (NS roads & EW streets)
+  if (
+    Math.abs(x) <= 7.6 ||
+    Math.abs(x + 52) <= 6.0 ||
+    Math.abs(x - 52) <= 6.0 ||
+    Math.abs(z + 15) <= 8.3 ||
+    Math.abs(z + 52) <= 6.0 ||
+    Math.abs(z + 84) <= 6.0
+  ) {
+    return 'pavement';
+  }
+
+  return 'grass';
 }

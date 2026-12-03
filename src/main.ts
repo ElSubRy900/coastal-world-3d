@@ -48,6 +48,7 @@ class CoastalWorldApp {
     cycleSpeed: 1.0,
     quality: detectDefaultQuality(),
     soundEnabled: true,
+    soundVolume: 0.85,
   };
 
   private readonly clock = new THREE.Clock();
@@ -68,12 +69,12 @@ class CoastalWorldApp {
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     this.container.appendChild(this.renderer.domElement);
 
-    // 2. Scene & PerspectiveCamera
+    // 2. Scene & High-Precision Depth Buffer PerspectiveCamera (near=0.25, far=1400)
     this.scene = new THREE.Scene();
     this.scene.background = new THREE.Color(0x0c1824);
 
     const { width, height } = this.getViewportSize();
-    this.camera = new THREE.PerspectiveCamera(62, width / Math.max(1, height), 0.14, 5000);
+    this.camera = new THREE.PerspectiveCamera(62, width / Math.max(1, height), 0.25, 1400);
 
     // 3. PBR Assets, Single Startup HDRI Environment & Batched/Instanced Coastal World
     this.assets = new AssetManager(this.renderer);
@@ -81,19 +82,22 @@ class CoastalWorldApp {
 
     this.environment = new CoastalEnvironment(this.scene, this.assets);
 
-    // 4. Player Avatar & Zero-GC Octree/Capsule Controller
+    // 4. Ambient Web Audio API Soundscape & Dynamic Weather + 24h Day/Night System
+    this.audio = new AmbientAudio(this.settings.soundVolume, this.settings.soundEnabled);
+    this.weather = new WeatherDayNightSystem(this.scene, this.assets, (distNorm) => {
+      this.audio.triggerThunder(distNorm);
+    });
+
+    // 5. Player Avatar & Zero-GC Octree/Capsule Controller with Surface-Aware Footsteps
     this.avatar = new PlayerAvatar(this.scene, this.assets, 0);
     this.player = new PlayerController(
       this.camera,
       this.environment.worldOctree,
-      this.avatar
+      this.avatar,
+      (surface, isRunning) => {
+        this.audio.playFootstep(surface, isRunning, this.weather.wetness);
+      }
     );
-
-    // 5. Ambient Web Audio API Soundscape & Dynamic Weather + 24h Day/Night System
-    this.audio = new AmbientAudio();
-    this.weather = new WeatherDayNightSystem(this.scene, this.assets, (distNorm) => {
-      this.audio.triggerThunder(distNorm);
-    });
 
     // 6. Apply initial mobile-optimized Quality Preset (Medium on touch, High on desktop)
     this.applyQualityPreset(this.settings.quality);
@@ -120,6 +124,9 @@ class CoastalWorldApp {
       },
       onSoundToggle: (enabled) => {
         this.audio.setEnabled(enabled);
+      },
+      onVolumeChange: (volume) => {
+        this.audio.setVolume(volume);
       },
       onFirstInteraction: () => {
         this.audio.unlockAndStart();
@@ -291,7 +298,10 @@ class CoastalWorldApp {
     );
 
     this.audio.update(
+      dt,
+      this.player.footPosition.x,
       this.player.footPosition.z,
+      this.weather.nightFactor,
       this.weather.windStrength,
       this.weather.rainIntensity
     );
@@ -309,12 +319,28 @@ class CoastalWorldApp {
     this.weather.forceLightningStrike();
   }
 
+  public setPlayerPoseForTest(x: number, z: number, lookYaw?: number, lookPitch?: number): void {
+    this.player.setPoseForTest(x, z, lookYaw, lookPitch);
+  }
+
   public getPlayerPosition(): { x: number; y: number; z: number } {
     return {
       x: Number(this.player.footPosition.x.toFixed(2)),
       y: Number(this.player.footPosition.y.toFixed(2)),
       z: Number(this.player.footPosition.z.toFixed(2)),
     };
+  }
+
+  public getCameraClipPlanes(): { near: number; far: number } {
+    return { near: this.camera.near, far: this.camera.far };
+  }
+
+  public getAudioDebugState() {
+    return this.audio.getDebugState();
+  }
+
+  public getLampPoolDebugState() {
+    return this.environment.getLampPoolDebugState();
   }
 
   public getRenderStats(): {

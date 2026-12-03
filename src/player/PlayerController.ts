@@ -1,9 +1,14 @@
 import * as THREE from 'three';
 import { Capsule } from 'three/addons/math/Capsule.js';
 import { Octree } from 'three/addons/math/Octree.js';
-import type { CameraMode, MovementInputState } from '../types';
+import type { CameraMode, MovementInputState, SurfaceType } from '../types';
 import { PlayerAvatar } from './PlayerAvatar';
-import { WATERLINE_Z, getTerrainHeight, getTownProfileY } from '../world/TerrainElevation';
+import {
+  WATERLINE_Z,
+  getSurfaceType,
+  getTerrainHeight,
+  getTownProfileY,
+} from '../world/TerrainElevation';
 
 const CAPSULE_RADIUS = 0.35;
 const CAPSULE_HEIGHT = 1.70;
@@ -22,6 +27,7 @@ export class PlayerController {
   private readonly camera: THREE.PerspectiveCamera;
   private readonly worldOctree: Octree;
   private readonly avatar: PlayerAvatar;
+  private readonly onFootstep?: (surface: SurfaceType, isRunning: boolean) => void;
 
   private cameraMode: CameraMode = 'third';
   private onFloor = false;
@@ -40,6 +46,7 @@ export class PlayerController {
   private readonly smoothLookTarget = new THREE.Vector3();
   private camInitialized = false;
   private headBobPhase = 0;
+  private stepDistanceAccum = 0.45;
 
   // Zero-GC reusable scratch vectors (zero allocations in RAF loop!)
   private readonly tmpForward = new THREE.Vector3();
@@ -54,11 +61,13 @@ export class PlayerController {
   constructor(
     camera: THREE.PerspectiveCamera,
     worldOctree: Octree,
-    avatar: PlayerAvatar
+    avatar: PlayerAvatar,
+    onFootstep?: (surface: SurfaceType, isRunning: boolean) => void
   ) {
     this.camera = camera;
     this.worldOctree = worldOctree;
     this.avatar = avatar;
+    this.onFootstep = onFootstep;
 
     // Spawn on Coastal Avenue facing South (+Z) framed by cafes, Promenade, Pier, and Ocean
     const spawnX = 0.0;
@@ -79,6 +88,13 @@ export class PlayerController {
     this.cameraMode = mode;
     this.avatar.setVisible(mode !== 'first');
 
+    // Maximize depth buffer precision to eliminate distant Z-fighting on mobile GPUs
+    const targetNear = mode === 'first' ? 0.18 : 0.25;
+    if (Math.abs(this.camera.near - targetNear) > 0.001) {
+      this.camera.near = targetNear;
+      this.camera.updateProjectionMatrix();
+    }
+
     if (mode === 'orbit' && prev !== 'orbit') {
       this.orbitYaw = this.lookYaw + 0.35;
       this.orbitPitch = Math.max(0.24, -this.lookPitch + 0.22);
@@ -88,6 +104,20 @@ export class PlayerController {
 
   public getCameraMode(): CameraMode {
     return this.cameraMode;
+  }
+
+  public setPoseForTest(x: number, z: number, lookYaw?: number, lookPitch?: number): void {
+    const y =
+      z >= 40
+        ? getTerrainHeight(x, z) + 0.12
+        : Math.max(getTerrainHeight(x, z), getTownProfileY(z)) + 0.14;
+    this.capsule.start.set(x, y + CAPSULE_RADIUS, z);
+    this.capsule.end.set(x, y + CAPSULE_HEIGHT, z);
+    this.velocity.set(0, 0, 0);
+    if (typeof lookYaw === 'number') this.lookYaw = lookYaw;
+    if (typeof lookPitch === 'number') this.lookPitch = lookPitch;
+    this.syncFootPosition();
+    this.camInitialized = false;
   }
 
   public applyLookDelta(dxPx: number, dyPx: number): void {
@@ -164,6 +194,24 @@ export class PlayerController {
 
     this.syncFootPosition();
     const horizSpeed = Math.hypot(this.velocity.x, this.velocity.z);
+
+    // Surface-aware footsteps synced naturally to walk / run stride
+    if (this.onFloor && horizSpeed > 0.35) {
+      this.stepDistanceAccum += horizSpeed * clampedDt;
+      const isRunning = horizSpeed > 4.65;
+      const strideLength = isRunning ? 1.04 : 0.78;
+      if (this.stepDistanceAccum >= strideLength) {
+        this.stepDistanceAccum -= strideLength;
+        const surface = getSurfaceType(
+          this.footPosition.x,
+          this.footPosition.y,
+          this.footPosition.z
+        );
+        this.onFootstep?.(surface, isRunning);
+      }
+    } else if (!this.onFloor || horizSpeed <= 0.12) {
+      this.stepDistanceAccum = Math.min(this.stepDistanceAccum, 0.52);
+    }
 
     let avatarTargetYaw: number | null = null;
     if (this.cameraMode === 'first') {
