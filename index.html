@@ -59,7 +59,28 @@
       </svg>
     </button>
 
-    <!-- Contextual Sit / Stand Pill (Hidden unless within 2.2m of a bench/seat or seated) -->
+    <!-- UI Element 3: Sleek Glassmorphic Bottom-Right Hold-to-Run Button -->
+    <button
+      id="btn-run"
+      class="run-btn"
+      type="button"
+      aria-label="Hold to Run"
+      aria-pressed="false"
+    >
+      <svg viewBox="0 0 24 24" width="26" height="26" aria-hidden="true">
+        <circle cx="15.2" cy="5.2" r="2.1" fill="currentColor" />
+        <path
+          d="M13.6 9.2l-2.6 3.5 3.1 2.2-1.4 4.6M11 12.7l-3.4-.5-2.1 2.4M13.6 9.2l3.1 1.6 2.1-1.3M11.7 9.6l-3.1-.7-1.4 1.6"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="2"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+        />
+      </svg>
+    </button>
+
+    <!-- Contextual Sit / Stand Pill (Hidden unless within 2.2m of a bench/seat or seated; positioned cleanly above Run button) -->
     <button
       id="btn-sit-action"
       class="sit-action-btn"

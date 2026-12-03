@@ -15,6 +15,8 @@ export interface AudioDebugState {
   initialized: boolean;
   footstepsPlayed: number;
   lastSurface: SurfaceType | null;
+  lastFoot: 'left' | 'right' | null;
+  footstepsUseOscillator: boolean;
   oceanDistMeters: number;
   oceanGain: number;
   foamGain: number;
@@ -83,6 +85,7 @@ export class AmbientAudio {
   // Verification / debug snapshots
   private footstepsPlayed = 0;
   private lastSurface: SurfaceType | null = null;
+  private lastFoot: 'left' | 'right' | null = null;
   private lastOceanDist = 56;
   private lastOceanTarget = 0;
   private lastFoamTarget = 0;
@@ -225,6 +228,8 @@ export class AmbientAudio {
       initialized: this.initialized,
       footstepsPlayed: this.footstepsPlayed,
       lastSurface: this.lastSurface,
+      lastFoot: this.lastFoot,
+      footstepsUseOscillator: false,
       oceanDistMeters: Number(this.lastOceanDist.toFixed(1)),
       oceanGain: Number(this.lastOceanTarget.toFixed(4)),
       foamGain: Number(this.lastFoamTarget.toFixed(4)),
@@ -418,130 +423,229 @@ export class AmbientAudio {
     }
   }
 
-  public playFootstep(surface: SurfaceType, isRunning: boolean, wetness = 0): void {
+  /**
+   * Pure acoustic multi-band filtered noise + damped physical body resonance footsteps.
+   * Strictly ZERO oscillators/beeps — realistic natural shoe-impact transients randomized ±7% per L/R foot!
+   */
+  public playFootstep(
+    surface: SurfaceType,
+    isRunning: boolean,
+    wetness = 0,
+    foot?: 'left' | 'right'
+  ): void {
     this.footstepsPlayed++;
     this.lastSurface = surface;
+    const activeFoot: 'left' | 'right' = foot ?? (this.stepParity === 0 ? 'left' : 'right');
+    this.lastFoot = activeFoot;
+    this.stepParity = activeFoot === 'left' ? 1 : 0;
 
     if (!this.ctx || !this.initialized || !this.enabled || !this.masterGain) return;
     if (this.ctx.state !== 'running') return;
     if (!this.pinkNoiseBuffer || !this.whiteNoiseBuffer) return;
 
     const now = this.ctx.currentTime;
-    this.stepParity = 1 - this.stepParity;
-    const pitchVar = (this.stepParity === 0 ? 0.96 : 1.05) * (0.96 + Math.random() * 0.08);
-    const velGain = isRunning ? 1.0 : 0.72;
+    // Slight natural ±7% pitch & gain randomization per Left/Right foot
+    const footBias = activeFoot === 'left' ? 0.97 : 1.03;
+    const pitchVar = footBias * (0.95 + Math.random() * 0.10);
+    const gainJitter = 0.93 + Math.random() * 0.14;
+    const velGain = (isRunning ? 0.98 : 0.62) * gainJitter;
+
+    // Subtle stereo placement matching Left/Right foot
+    const panner = this.ctx.createStereoPanner ? this.ctx.createStereoPanner() : null;
+    if (panner) {
+      panner.pan.value = activeFoot === 'left' ? -0.08 : 0.08;
+      panner.connect(this.masterGain);
+    }
+    const dest = panner ?? this.masterGain;
+
+    const triggerBandBurst = (
+      buffer: AudioBuffer,
+      filterType: BiquadFilterType,
+      freqStart: number,
+      freqEnd: number,
+      q: number,
+      attackSec: number,
+      decaySec: number,
+      peakGain: number
+    ) => {
+      if (!this.ctx) return;
+      const src = this.ctx.createBufferSource();
+      src.buffer = buffer;
+      const filter = this.ctx.createBiquadFilter();
+      filter.type = filterType;
+      filter.Q.value = q;
+      filter.frequency.setValueAtTime(Math.max(40, freqStart), now);
+      if (Math.abs(freqEnd - freqStart) > 5) {
+        filter.frequency.exponentialRampToValueAtTime(Math.max(40, freqEnd), now + decaySec * 0.85);
+      }
+
+      const env = this.ctx.createGain();
+      env.gain.setValueAtTime(0.0005, now);
+      env.gain.linearRampToValueAtTime(peakGain, now + attackSec);
+      env.gain.exponentialRampToValueAtTime(0.0005, now + decaySec);
+
+      src.connect(filter);
+      filter.connect(env);
+      env.connect(dest);
+
+      const maxOffset = Math.max(0.05, buffer.duration - decaySec - 0.05);
+      src.start(now, Math.random() * maxOffset, decaySec + 0.025);
+    };
 
     if (surface === 'wood') {
-      const osc = this.ctx.createOscillator();
-      osc.type = 'triangle';
-      osc.frequency.setValueAtTime(195 * pitchVar, now);
-      osc.frequency.exponentialRampToValueAtTime(92 * pitchVar, now + 0.075);
-
-      const oscEnv = this.ctx.createGain();
-      oscEnv.gain.setValueAtTime(0.001, now);
-      oscEnv.gain.linearRampToValueAtTime(0.26 * velGain, now + 0.008);
-      oscEnv.gain.exponentialRampToValueAtTime(0.001, now + 0.095);
-      osc.connect(oscEnv);
-      oscEnv.connect(this.masterGain);
-      osc.start(now);
-      osc.stop(now + 0.11);
-
-      const noise = this.ctx.createBufferSource();
-      noise.buffer = this.pinkNoiseBuffer;
-      const bp = this.ctx.createBiquadFilter();
-      bp.type = 'bandpass';
-      bp.frequency.setValueAtTime(540 * pitchVar, now);
-      bp.Q.value = 2.4;
-
-      const nEnv = this.ctx.createGain();
-      nEnv.gain.setValueAtTime(0.001, now);
-      nEnv.gain.linearRampToValueAtTime(0.38 * velGain, now + 0.006);
-      nEnv.gain.exponentialRampToValueAtTime(0.001, now + 0.085);
-      noise.connect(bp);
-      bp.connect(nEnv);
-      nEnv.connect(this.masterGain);
-      noise.start(now, Math.random() * 2.5, 0.12);
-    } else if (surface === 'pavement') {
-      const noise = this.ctx.createBufferSource();
-      noise.buffer = this.whiteNoiseBuffer;
-      const bp = this.ctx.createBiquadFilter();
-      bp.type = 'bandpass';
-      bp.frequency.setValueAtTime(1180 * pitchVar, now);
-      bp.Q.value = 1.6;
-
-      const nEnv = this.ctx.createGain();
-      nEnv.gain.setValueAtTime(0.001, now);
-      nEnv.gain.linearRampToValueAtTime(0.28 * velGain, now + 0.005);
-      nEnv.gain.exponentialRampToValueAtTime(0.001, now + 0.068);
-      noise.connect(bp);
-      bp.connect(nEnv);
-      nEnv.connect(this.masterGain);
-      noise.start(now, Math.random() * 1.2, 0.09);
-
-      const thump = this.ctx.createOscillator();
-      thump.type = 'sine';
-      thump.frequency.setValueAtTime(240 * pitchVar, now);
-      thump.frequency.exponentialRampToValueAtTime(105 * pitchVar, now + 0.042);
-      const tEnv = this.ctx.createGain();
-      tEnv.gain.setValueAtTime(0.001, now);
-      tEnv.gain.linearRampToValueAtTime(0.14 * velGain, now + 0.004);
-      tEnv.gain.exponentialRampToValueAtTime(0.001, now + 0.05);
-      thump.connect(tEnv);
-      tEnv.connect(this.masterGain);
-      thump.start(now);
-      thump.stop(now + 0.06);
+      // Boardwalk & Pier: warm hollow coastal timber plank resonance (150-320 Hz damped bandpass) + crisp sole contact (~70ms)
+      triggerBandBurst(
+        this.pinkNoiseBuffer,
+        'bandpass',
+        265 * pitchVar,
+        168 * pitchVar,
+        3.6,
+        0.005,
+        0.072,
+        0.48 * velGain
+      );
+      triggerBandBurst(
+        this.pinkNoiseBuffer,
+        'lowpass',
+        310 * pitchVar,
+        180 * pitchVar,
+        0.9,
+        0.004,
+        0.064,
+        0.24 * velGain
+      );
+      triggerBandBurst(
+        this.whiteNoiseBuffer,
+        'bandpass',
+        1020 * pitchVar,
+        740 * pitchVar,
+        1.5,
+        0.003,
+        0.036,
+        0.16 * velGain
+      );
     } else if (surface === 'sand') {
-      const noise = this.ctx.createBufferSource();
-      noise.buffer = this.whiteNoiseBuffer;
-      const bp = this.ctx.createBiquadFilter();
-      bp.type = 'bandpass';
-      bp.frequency.setValueAtTime(1950 * pitchVar, now);
-      bp.frequency.exponentialRampToValueAtTime(1250 * pitchVar, now + 0.11);
-      bp.Q.value = 0.9;
-
-      const nEnv = this.ctx.createGain();
-      nEnv.gain.setValueAtTime(0.001, now);
-      nEnv.gain.linearRampToValueAtTime(0.24 * velGain, now + 0.022);
-      nEnv.gain.exponentialRampToValueAtTime(0.001, now + 0.13);
-      noise.connect(bp);
-      bp.connect(nEnv);
-      nEnv.connect(this.masterGain);
-      noise.start(now, Math.random() * 1.2, 0.16);
+      // Beach: soft dry granular shifting sand crunch/brush (700-3600 Hz soft grain envelope ~135ms, ZERO hard click!)
+      triggerBandBurst(
+        this.whiteNoiseBuffer,
+        'bandpass',
+        1750 * pitchVar,
+        920 * pitchVar,
+        0.72,
+        0.024,
+        0.138,
+        0.22 * velGain
+      );
+      triggerBandBurst(
+        this.pinkNoiseBuffer,
+        'bandpass',
+        3100 * pitchVar,
+        2150 * pitchVar,
+        0.85,
+        0.028,
+        0.125,
+        0.14 * velGain
+      );
+      triggerBandBurst(
+        this.pinkNoiseBuffer,
+        'lowpass',
+        340 * pitchVar,
+        220 * pitchVar,
+        0.7,
+        0.022,
+        0.095,
+        0.11 * velGain
+      );
+    } else if (surface === 'concrete') {
+      // Sidewalks / Patios / Plaza / Stone Stairs: clean crisp shoe sole tap on stone/concrete (900-3000 Hz, tight ~42ms)
+      triggerBandBurst(
+        this.whiteNoiseBuffer,
+        'bandpass',
+        2050 * pitchVar,
+        1350 * pitchVar,
+        1.45,
+        0.003,
+        0.042,
+        0.25 * velGain
+      );
+      triggerBandBurst(
+        this.pinkNoiseBuffer,
+        'bandpass',
+        440 * pitchVar,
+        280 * pitchVar,
+        1.9,
+        0.004,
+        0.044,
+        0.26 * velGain
+      );
+    } else if (surface === 'asphalt') {
+      // Town Roads & Crosswalks: firm slightly gritty tarmac shoe step
+      triggerBandBurst(
+        this.whiteNoiseBuffer,
+        'bandpass',
+        1380 * pitchVar,
+        920 * pitchVar,
+        1.05,
+        0.004,
+        0.052,
+        0.24 * velGain
+      );
+      triggerBandBurst(
+        this.whiteNoiseBuffer,
+        'highpass',
+        2950 * pitchVar,
+        2500 * pitchVar,
+        0.75,
+        0.005,
+        0.036,
+        0.085 * velGain
+      );
+      triggerBandBurst(
+        this.pinkNoiseBuffer,
+        'lowpass',
+        370 * pitchVar,
+        230 * pitchVar,
+        0.85,
+        0.004,
+        0.048,
+        0.24 * velGain
+      );
     } else {
-      const noise = this.ctx.createBufferSource();
-      noise.buffer = this.pinkNoiseBuffer;
-      const bp = this.ctx.createBiquadFilter();
-      bp.type = 'bandpass';
-      bp.frequency.setValueAtTime(2100 * pitchVar, now);
-      bp.Q.value = 1.1;
-
-      const nEnv = this.ctx.createGain();
-      nEnv.gain.setValueAtTime(0.001, now);
-      nEnv.gain.linearRampToValueAtTime(0.22 * velGain, now + 0.018);
-      nEnv.gain.exponentialRampToValueAtTime(0.001, now + 0.11);
-      noise.connect(bp);
-      bp.connect(nEnv);
-      nEnv.connect(this.masterGain);
-      noise.start(now, Math.random() * 2.5, 0.14);
+      // Grass / Lawns / Parks: soft muted earthy grass brush/step (~100ms gentle low-passed rustle)
+      triggerBandBurst(
+        this.pinkNoiseBuffer,
+        'lowpass',
+        410 * pitchVar,
+        240 * pitchVar,
+        0.75,
+        0.016,
+        0.096,
+        0.22 * velGain
+      );
+      triggerBandBurst(
+        this.pinkNoiseBuffer,
+        'bandpass',
+        2250 * pitchVar,
+        1450 * pitchVar,
+        0.85,
+        0.022,
+        0.106,
+        0.14 * velGain
+      );
     }
 
-    if (wetness > 0.35) {
-      const splash = this.ctx.createBufferSource();
-      splash.buffer = this.whiteNoiseBuffer;
-      const hp = this.ctx.createBiquadFilter();
-      hp.type = 'bandpass';
-      hp.frequency.setValueAtTime(3250 * pitchVar, now);
-      hp.Q.value = 0.85;
-
-      const sEnv = this.ctx.createGain();
-      const splashGain = 0.16 * velGain * wetness;
-      sEnv.gain.setValueAtTime(0.001, now);
-      sEnv.gain.linearRampToValueAtTime(splashGain, now + 0.012);
-      sEnv.gain.exponentialRampToValueAtTime(0.001, now + 0.09);
-      splash.connect(hp);
-      hp.connect(sEnv);
-      sEnv.connect(this.masterGain);
-      splash.start(now, Math.random() * 1.2, 0.11);
+    // Subtle water-film splash ONLY when road/pavement/wood is wet in Rain/Storm
+    if (wetness > 0.35 && surface !== 'sand') {
+      triggerBandBurst(
+        this.whiteNoiseBuffer,
+        'bandpass',
+        3350 * pitchVar,
+        2400 * pitchVar,
+        0.85,
+        0.01,
+        0.088,
+        0.15 * velGain * wetness
+      );
     }
   }
 

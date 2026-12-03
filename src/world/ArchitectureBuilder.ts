@@ -859,16 +859,16 @@ export class ArchitectureBuilder {
     // add a crisp level stone patio plinth flush with floorLocalY so chairs & table sit 100% level!
     if (Math.abs(floorLocalY) > 0.03) {
       const plinthH = 0.55;
-      parent.add(
-        this.makeMesh(
-          new THREE.BoxGeometry(2.45, plinthH, 1.38),
-          this.assets.materials.plazaStone,
-          tx,
-          floorLocalY - plinthH * 0.5,
-          tz,
-          false
-        )
+      const patioPlinth = this.makeMesh(
+        new THREE.BoxGeometry(2.45, plinthH, 1.38),
+        this.assets.materials.plazaStone,
+        tx,
+        floorLocalY - plinthH * 0.5,
+        tz,
+        false
       );
+      patioPlinth.userData.surfaceType = 'concrete';
+      parent.add(patioPlinth);
       this.addLocalCollider(colGroup, 2.45, plinthH, 1.38, tx, floorLocalY - plinthH * 0.5, tz);
     }
 

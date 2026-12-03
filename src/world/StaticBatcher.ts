@@ -5,6 +5,7 @@ interface MergeBucket {
   material: THREE.Material;
   castShadow: boolean;
   receiveShadow: boolean;
+  surfaceType?: string;
   geometries: THREE.BufferGeometry[];
 }
 
@@ -76,6 +77,7 @@ export function mergeStaticHierarchy(
     if (Array.isArray(mesh.material)) return;
 
     const mat = mesh.material;
+    const surfaceTag = typeof mesh.userData?.surfaceType === 'string' ? mesh.userData.surfaceType : undefined;
     // Bucket by (material, castShadow) — receiveShadow stays true across merged static world surfaces
     const key = `${getMatId(mat)}_${mesh.castShadow ? 1 : 0}`;
     let bucket = buckets.get(key);
@@ -84,9 +86,12 @@ export function mergeStaticHierarchy(
         material: mat,
         castShadow: mesh.castShadow,
         receiveShadow: true,
+        surfaceType: surfaceTag,
         geometries: [],
       };
       buckets.set(key, bucket);
+    } else if (surfaceTag && !bucket.surfaceType) {
+      bucket.surfaceType = surfaceTag;
     }
 
     bucket.geometries.push(normalizeForMerge(mesh.geometry, mesh.matrixWorld));
@@ -104,6 +109,9 @@ export function mergeStaticHierarchy(
     const mesh = new THREE.Mesh(mergedGeo, bucket.material);
     mesh.castShadow = bucket.castShadow;
     mesh.receiveShadow = bucket.receiveShadow;
+    if (bucket.surfaceType) {
+      mesh.userData.surfaceType = bucket.surfaceType;
+    }
     mesh.matrixAutoUpdate = false;
     mesh.updateMatrix();
     targetGroup.add(mesh);

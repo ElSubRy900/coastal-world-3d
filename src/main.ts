@@ -70,7 +70,7 @@ class CoastalWorldApp {
     });
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 0.52;
+    this.renderer.toneMappingExposure = 0.88;
     this.renderer.shadowMap.enabled = true;
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     this.container.appendChild(this.renderer.domElement);
@@ -99,15 +99,16 @@ class CoastalWorldApp {
       this.audio.triggerThunder(distNorm);
     });
 
-    // 5. Player Avatar & Zero-GC Octree/Capsule Controller with Surface-Aware Footsteps & Sitting
+    // 5. Player Avatar & Zero-GC Octree/Capsule Controller with Surface-Aware Heel-Strike Footsteps & Sitting
     this.avatar = new PlayerAvatar(this.scene, this.assets, 0);
     this.player = new PlayerController(
       this.camera,
       this.environment.worldOctree,
       this.avatar,
-      (surface, isRunning) => {
-        this.audio.playFootstep(surface, isRunning, this.weather.wetness);
-      }
+      (surface, isRunning, foot) => {
+        this.audio.playFootstep(surface, isRunning, this.weather.wetness, foot);
+      },
+      (x, y, z) => this.environment.detectSurfaceAt(x, y, z)
     );
 
     // 6. Apply initial mobile-optimized Quality Preset (Medium on touch, High on desktop)
@@ -360,6 +361,7 @@ class CoastalWorldApp {
       this.player.footPosition,
       (label) => this.ui.setWeatherStatusBadge(label)
     );
+    this.renderer.toneMappingExposure = this.weather.recommendedExposure;
 
     this.environment.update(
       dt,
@@ -455,6 +457,31 @@ class CoastalWorldApp {
       x: Number(this.player.footPosition.x.toFixed(2)),
       y: Number(this.player.footPosition.y.toFixed(2)),
       z: Number(this.player.footPosition.z.toFixed(2)),
+    };
+  }
+
+  public getAvatarArmWorldPositions() {
+    return this.avatar.getArmBoneWorldPositions();
+  }
+
+  public getPlayerSpeed(): number {
+    return Number(this.player.getCurrentSpeed().toFixed(3));
+  }
+
+  public getPlayerLookYaw(): number {
+    return Number(this.player.getLookYaw().toFixed(4));
+  }
+
+  public detectSurfaceAtPlayer() {
+    const p = this.player.footPosition;
+    return this.environment.detectSurfaceAt(p.x, p.y, p.z);
+  }
+
+  public getLightingDebugState() {
+    return {
+      ...this.weather.getLightingDebugState(),
+      timeOfDay: Number(this.settings.timeOfDay.toFixed(2)),
+      rendererExposure: Number(this.renderer.toneMappingExposure.toFixed(3)),
     };
   }
 
