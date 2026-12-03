@@ -1,0 +1,21 @@
+{
+  "name": "coastal-world-3d",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Realistic solo-exploration 3D Open-World Coastal Town & Neighbourhood Web Game",
+  "type": "module",
+  "scripts": {
+    "dev": "node scripts/dev-server.mjs",
+    "build": "tsc --noEmit && node scripts/build.mjs",
+    "preview": "node scripts/preview-server.mjs",
+    "typecheck": "tsc --noEmit",
+    "fetch-assets": "node scripts/fetch-assets.mjs"
+  },
+  "dependencies": {
+    "three": "file:vendor/three-0.170.0.tgz"
+  },
+  "devDependencies": {
+    "@types/three": "file:vendor/types-three-0.170.0.tgz",
+    "typescript": "file:vendor/typescript-5.6.3.tgz"
+  }
+}
