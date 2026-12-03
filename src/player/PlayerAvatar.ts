@@ -60,6 +60,7 @@ export class PlayerAvatar {
     targetYaw: number | null
   ): void {
     this.root.position.copy(footPosition);
+    if (!this.root.visible) return;
 
     // Smoothly turn character toward movement heading
     if (targetYaw !== null) {
@@ -110,7 +111,12 @@ export class PlayerAvatar {
     model.traverse((obj) => {
       if ((obj as THREE.Mesh).isMesh) {
         const mesh = obj as THREE.Mesh;
-        mesh.castShadow = true;
+        const skipShadow =
+          mesh.name === 'EyeLeft' ||
+          mesh.name === 'EyeRight' ||
+          mesh.name === 'Wolf3D_Teeth' ||
+          mesh.name === 'Wolf3D_Beard';
+        mesh.castShadow = !skipShadow;
         mesh.receiveShadow = true;
         mesh.frustumCulled = false;
       }

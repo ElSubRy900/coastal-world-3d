@@ -6,11 +6,13 @@ import { PlayerAvatar } from './PlayerAvatar';
 import { WATERLINE_Z, getTerrainHeight, getTownProfileY } from '../world/TerrainElevation';
 
 const CAPSULE_RADIUS = 0.35;
-const CAPSULE_HEIGHT = 1.70; // total player eye height
+const CAPSULE_HEIGHT = 1.70;
 const GRAVITY = 22.0;
-const WALK_SPEED = 4.1;
-const SPRINT_SPEED = 7.2;
-const PHYSICS_STEPS = 5;
+const MIN_WALK_SPEED = 1.25;
+const MAX_WALK_SPEED = 4.2;
+const SPRINT_SPEED = 7.3;
+const PHYSICS_STEPS = 4;
+const JOYSTICK_DEADZONE = 0.08;
 
 export class PlayerController {
   public readonly capsule: Capsule;
@@ -24,7 +26,7 @@ export class PlayerController {
   private cameraMode: CameraMode = 'third';
   private onFloor = false;
 
-  // 1st & 3rd person look angles (yaw=0 looks toward -Z; yaw=Math.PI looks toward +Z Ocean!)
+  // 1st & 3rd person look angles (yaw=Math.PI looks toward +Z Ocean)
   private lookYaw = Math.PI;
   private lookPitch = -0.06;
 
@@ -34,17 +36,20 @@ export class PlayerController {
   private orbitDistance = 6.6;
 
   // Smooth follow camera state
-  private smoothCamPos = new THREE.Vector3();
-  private smoothLookTarget = new THREE.Vector3();
+  private readonly smoothCamPos = new THREE.Vector3();
+  private readonly smoothLookTarget = new THREE.Vector3();
   private camInitialized = false;
   private headBobPhase = 0;
 
+  // Zero-GC reusable scratch vectors (zero allocations in RAF loop!)
   private readonly tmpForward = new THREE.Vector3();
   private readonly tmpRight = new THREE.Vector3();
   private readonly tmpWishDir = new THREE.Vector3();
   private readonly tmpRay = new THREE.Ray();
   private readonly tmpCamTarget = new THREE.Vector3();
   private readonly tmpDesiredCam = new THREE.Vector3();
+  private readonly tmpTranslate = new THREE.Vector3();
+  private readonly tmpPush = new THREE.Vector3();
 
   constructor(
     camera: THREE.PerspectiveCamera,
@@ -55,7 +60,7 @@ export class PlayerController {
     this.worldOctree = worldOctree;
     this.avatar = avatar;
 
-    // Spawn on Coastal Avenue facing South (+Z) framed by coastal cafes, Promenade, Pier, and Ocean!
+    // Spawn on Coastal Avenue facing South (+Z) framed by cafes, Promenade, Pier, and Ocean
     const spawnX = 0.0;
     const spawnZ = -2.5;
     const spawnY = getTownProfileY(spawnZ) + 0.06;
@@ -117,28 +122,40 @@ export class PlayerController {
   public update(dt: number, input: MovementInputState): void {
     const clampedDt = Math.min(dt, 0.05);
 
-    // Determine active reference yaw (orbit camera yaw in 360° mode, lookYaw in 1st/3rd person)
+    // Camera-relative 360° movement basis
     const refYaw = this.cameraMode === 'orbit' ? this.orbitYaw : this.lookYaw;
     this.tmpForward.set(-Math.sin(refYaw), 0, -Math.cos(refYaw)).normalize();
     this.tmpRight.set(Math.cos(refYaw), 0, -Math.sin(refYaw)).normalize();
 
-    const moveZ = (input.forward ? 1 : 0) - (input.backward ? 1 : 0);
-    const moveX = (input.right ? 1 : 0) - (input.left ? 1 : 0);
-    const hasMoveInput = moveZ !== 0 || moveX !== 0;
+    const mag = input.magnitude;
+    const hasMoveInput = mag > JOYSTICK_DEADZONE;
 
     this.tmpWishDir.set(0, 0, 0);
+    let targetSpeed = 0;
+
     if (hasMoveInput) {
       this.tmpWishDir
-        .addScaledVector(this.tmpForward, moveZ)
-        .addScaledVector(this.tmpRight, moveX)
-        .normalize();
-    }
+        .addScaledVector(this.tmpForward, input.moveY)
+        .addScaledVector(this.tmpRight, input.moveX);
+      const lenSq = this.tmpWishDir.lengthSq();
+      if (lenSq > 0.0001) {
+        this.tmpWishDir.multiplyScalar(1 / Math.sqrt(lenSq));
+      }
 
-    const targetSpeed = hasMoveInput
-      ? input.sprint
-        ? SPRINT_SPEED
-        : WALK_SPEED
-      : 0;
+      // Smooth proportional speed curve: slight push = realistic walk, outer edge = jog/sprint
+      if (input.sprint && mag >= 0.95) {
+        targetSpeed = SPRINT_SPEED;
+      } else {
+        const norm = (mag - JOYSTICK_DEADZONE) / (1.0 - JOYSTICK_DEADZONE);
+        if (norm <= 0.72) {
+          const walkT = norm / 0.72;
+          targetSpeed = THREE.MathUtils.lerp(MIN_WALK_SPEED, MAX_WALK_SPEED, walkT);
+        } else {
+          const runT = (norm - 0.72) / 0.28;
+          targetSpeed = THREE.MathUtils.lerp(MAX_WALK_SPEED, SPRINT_SPEED, runT);
+        }
+      }
+    }
 
     const subDt = clampedDt / PHYSICS_STEPS;
     for (let i = 0; i < PHYSICS_STEPS; i++) {
@@ -148,7 +165,6 @@ export class PlayerController {
     this.syncFootPosition();
     const horizSpeed = Math.hypot(this.velocity.x, this.velocity.z);
 
-    // Avatar heading: in 1st person match camera yaw; in 3rd/orbit turn smoothly toward movement vector!
     let avatarTargetYaw: number | null = null;
     if (this.cameraMode === 'first') {
       avatarTargetYaw = this.lookYaw + Math.PI;
@@ -161,38 +177,32 @@ export class PlayerController {
   }
 
   private stepPhysics(subDt: number, hasMoveInput: boolean, targetSpeed: number): void {
-    // Horizontal acceleration & crisp stop damping
     const accelRate = this.onFloor ? 16.0 : 5.0;
     const desiredVx = this.tmpWishDir.x * targetSpeed;
     const desiredVz = this.tmpWishDir.z * targetSpeed;
 
-    this.velocity.x = THREE.MathUtils.lerp(
-      this.velocity.x,
-      desiredVx,
-      Math.min(1, subDt * accelRate)
-    );
-    this.velocity.z = THREE.MathUtils.lerp(
-      this.velocity.z,
-      desiredVz,
-      Math.min(1, subDt * accelRate)
-    );
+    const k = Math.min(1, subDt * accelRate);
+    this.velocity.x += (desiredVx - this.velocity.x) * k;
+    this.velocity.z += (desiredVz - this.velocity.z) * k;
 
     if (!hasMoveInput && this.onFloor && Math.hypot(this.velocity.x, this.velocity.z) < 0.05) {
       this.velocity.x = 0;
       this.velocity.z = 0;
     }
 
-    // Gravity (light downward stick when grounded so walking down slopes/stairs stays planted)
     if (this.onFloor && !hasMoveInput) {
       this.velocity.y = 0;
     } else {
       this.velocity.y -= GRAVITY * subDt;
     }
 
-    const dx = this.velocity.x * subDt;
-    const dy = this.velocity.y * subDt;
-    const dz = this.velocity.z * subDt;
-    this.capsule.translate(new THREE.Vector3(dx, dy, dz));
+    // Zero-GC translation using reusable scratch vector
+    this.tmpTranslate.set(
+      this.velocity.x * subDt,
+      this.velocity.y * subDt,
+      this.velocity.z * subDt
+    );
+    this.capsule.translate(this.tmpTranslate);
 
     this.onFloor = false;
     const result = this.worldOctree.capsuleIntersect(this.capsule);
@@ -200,21 +210,21 @@ export class PlayerController {
       if (result.normal.y > 0.52) {
         this.onFloor = true;
         if (!hasMoveInput) {
-          // Pure vertical resolution when standing idle on hills/stairs -> zero phantom slope sliding!
           const liftY = result.depth / Math.max(0.55, result.normal.y);
           this.capsule.start.y += liftY;
           this.capsule.end.y += liftY;
           this.velocity.set(0, 0, 0);
         } else {
-          this.capsule.translate(result.normal.clone().multiplyScalar(result.depth));
+          this.tmpPush.copy(result.normal).multiplyScalar(result.depth);
+          this.capsule.translate(this.tmpPush);
           const vn = result.normal.dot(this.velocity);
           if (vn < 0) {
             this.velocity.addScaledVector(result.normal, -vn);
           }
         }
       } else {
-        // Wall, building, seawall railing, or fence collision
-        this.capsule.translate(result.normal.clone().multiplyScalar(result.depth));
+        this.tmpPush.copy(result.normal).multiplyScalar(result.depth);
+        this.capsule.translate(this.tmpPush);
         const vn = result.normal.dot(this.velocity);
         if (vn < 0) {
           this.velocity.addScaledVector(result.normal, -vn);
@@ -222,7 +232,7 @@ export class PlayerController {
       }
     }
 
-    // Rock-solid terrain & shoreline safety guards so player NEVER falls through terrain or walks underwater
+    // Terrain & shoreline safety guards
     const footX = this.capsule.start.x;
     const footZ = this.capsule.start.z;
     const footY = this.capsule.start.y - CAPSULE_RADIUS;
@@ -236,7 +246,6 @@ export class PlayerController {
       this.onFloor = true;
     }
 
-    // Prevent walking into deep water when on the beach (below Pier deck elevation)
     if (footY < 2.1 && footZ > WATERLINE_Z - 0.55) {
       const pushBack = footZ - (WATERLINE_Z - 0.55);
       this.capsule.start.z -= pushBack;
@@ -255,8 +264,7 @@ export class PlayerController {
 
   private updateCamera(dt: number, horizSpeed: number): void {
     if (this.cameraMode === 'first') {
-      // 1st-Person eye-level camera (1.70m) with natural walking head-bob
-      const speedFactor = THREE.MathUtils.clamp(horizSpeed / WALK_SPEED, 0, 1.5);
+      const speedFactor = THREE.MathUtils.clamp(horizSpeed / MAX_WALK_SPEED, 0, 1.5);
       if (this.onFloor && horizSpeed > 0.2) {
         this.headBobPhase += dt * (6.2 + speedFactor * 3.4);
       } else {
@@ -279,7 +287,6 @@ export class PlayerController {
     }
 
     if (this.cameraMode === 'third') {
-      // 3rd-Person over-the-shoulder follow camera with Octree wall-collision prevention
       const shoulderRightX = Math.cos(this.lookYaw) * 0.34;
       const shoulderRightZ = -Math.sin(this.lookYaw) * 0.34;
 
@@ -291,7 +298,6 @@ export class PlayerController {
 
       const maxDist = 3.35;
       const cosPitch = Math.cos(this.lookPitch);
-      // Camera sits BEHIND look direction (+sin(yaw), -sin(pitch), +cos(yaw))
       const dirX = Math.sin(this.lookYaw) * cosPitch;
       const dirY = -Math.sin(this.lookPitch);
       const dirZ = Math.cos(this.lookYaw) * cosPitch;
@@ -306,10 +312,9 @@ export class PlayerController {
         safeDist = Math.max(0.6, hit.distance - 0.28);
       }
 
-      this.tmpDesiredCam
-        .multiplyScalar(safeDist)
-        .add(this.tmpCamTarget)
-        .add(new THREE.Vector3(shoulderRightX * 0.5, 0, shoulderRightZ * 0.5));
+      this.tmpDesiredCam.multiplyScalar(safeDist).add(this.tmpCamTarget);
+      this.tmpDesiredCam.x += shoulderRightX * 0.5;
+      this.tmpDesiredCam.z += shoulderRightZ * 0.5;
 
       const groundAtCam = getTerrainHeight(this.tmpDesiredCam.x, this.tmpDesiredCam.z);
       if (this.tmpDesiredCam.y < groundAtCam + 0.35) {

@@ -4,7 +4,7 @@ export type WeatherPreset = 'clear' | 'cloudy' | 'fog' | 'rain' | 'thunderstorm'
 
 export type WeatherMode = 'auto' | 'live' | WeatherPreset;
 
-export type QualityPreset = 'low' | 'high' | 'ultra';
+export type QualityPreset = 'low' | 'medium' | 'high' | 'ultra';
 
 export interface GameSettings {
   cameraMode: CameraMode;
@@ -17,9 +17,8 @@ export interface GameSettings {
 }
 
 export interface MovementInputState {
-  forward: boolean;
-  backward: boolean;
-  left: boolean;
-  right: boolean;
-  sprint: boolean;
+  moveX: number; // -1 (left) .. +1 (right)
+  moveY: number; // -1 (backward) .. +1 (forward)
+  magnitude: number; // 0..1 analog intensity
+  sprint: boolean; // outer ring auto-sprint or Shift key
 }

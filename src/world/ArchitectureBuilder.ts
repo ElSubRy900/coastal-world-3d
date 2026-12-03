@@ -503,7 +503,7 @@ export class ArchitectureBuilder {
       gable.position.set(0, totalH + 0.26, 0);
       group.add(gable);
     } else {
-      // Parapet wall + recessed flat roof
+      // Parapet wall + recessed flat roof (matches building wall/roof shadow bucket -> 1 merged draw call per material!)
       group.add(
         this.makeMesh(
           new THREE.BoxGeometry(w + 0.12, 0.55, d + 0.12),
@@ -511,7 +511,7 @@ export class ArchitectureBuilder {
           0,
           totalH + 0.52,
           0,
-          false
+          true
         )
       );
       group.add(
@@ -521,7 +521,7 @@ export class ArchitectureBuilder {
           0,
           totalH + 0.72,
           0,
-          false
+          true
         )
       );
     }
@@ -593,17 +593,13 @@ export class ArchitectureBuilder {
       );
     }
 
-    // Sloped coastal fabric awning over storefront
-    const awningMat = new THREE.MeshStandardMaterial({
-      color: cfg.awningColor,
-      roughness: 0.78,
-      metalness: 0.02,
-    });
+    // Sloped coastal fabric awning over storefront (uses shared cached material for single-draw-call batching)
+    const awningMat = this.assets.getAwningMaterial(cfg.awningColor);
     const awningW = w * 0.88;
     const awningSlope = new THREE.Mesh(new THREE.BoxGeometry(awningW, 0.09, 1.45), awningMat);
     awningSlope.position.set(0, 3.12, d * 0.5 + 0.68);
     awningSlope.rotation.x = 0.32;
-    awningSlope.castShadow = true;
+    awningSlope.castShadow = false;
     awningSlope.receiveShadow = true;
     group.add(awningSlope);
 
@@ -815,27 +811,30 @@ export class ArchitectureBuilder {
     const top = new THREE.Mesh(this.unitCyl, this.assets.materials.trimWhite);
     top.scale.set(0.55, 0.04, 0.55);
     top.position.set(tx, 0.74, tz);
-    top.castShadow = true;
+    top.castShadow = false;
     top.receiveShadow = true;
     parent.add(top);
 
     const leg = new THREE.Mesh(this.unitCyl, this.assets.materials.darkMetal);
     leg.scale.set(0.04, 0.74, 0.04);
     leg.position.set(tx, 0.37, tz);
+    leg.receiveShadow = true;
     parent.add(leg);
 
     // Patio umbrella
     const pole = new THREE.Mesh(this.unitCyl, this.assets.materials.darkWood);
     pole.scale.set(0.03, 2.35, 0.03);
     pole.position.set(tx, 1.18, tz);
+    pole.receiveShadow = true;
     parent.add(pole);
 
     const canopy = new THREE.Mesh(
       new THREE.ConeGeometry(1.25, 0.42, 8),
-      new THREE.MeshStandardMaterial({ color: umbrellaColor, roughness: 0.8 })
+      this.assets.getAwningMaterial(umbrellaColor)
     );
     canopy.position.set(tx, 2.36, tz);
-    canopy.castShadow = true;
+    canopy.castShadow = false;
+    canopy.receiveShadow = true;
     parent.add(canopy);
 
     // Two café chairs flanking table

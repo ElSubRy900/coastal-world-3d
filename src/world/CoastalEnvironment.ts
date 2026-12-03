@@ -1,8 +1,16 @@
 import * as THREE from 'three';
 import { Water } from 'three/addons/objects/Water.js';
 import { Octree } from 'three/addons/math/Octree.js';
+import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
+import type { QualityPreset } from '../types';
 import { AssetManager } from '../assets/AssetManager';
 import { ArchitectureBuilder } from './ArchitectureBuilder';
+import { LightweightCoastalOcean } from './LightweightCoastalOcean';
+import {
+  createStaticInstancedMesh,
+  mergeStaticHierarchy,
+  normalizeForMerge,
+} from './StaticBatcher';
 import {
   BEACH_STAIRS,
   PIER_SPEC,
@@ -14,57 +22,97 @@ import {
   isSeawallOpening,
 } from './TerrainElevation';
 
-interface SwayingTree {
-  crown: THREE.Object3D;
-  phase: number;
-  ampScale: number;
-}
-
-interface StreetlampInstance {
-  bulbWorldPos: THREE.Vector3;
-  halo: THREE.Sprite;
-  pool: THREE.Mesh;
-}
+const LAMP_POINT_LIGHT_POOL = 3;
 
 export class CoastalEnvironment {
   public readonly visualGroup = new THREE.Group();
   public readonly collisionGroup = new THREE.Group();
   public readonly worldOctree = new Octree();
-  public water!: Water;
 
   private readonly assets: AssetManager;
+  private readonly staticBuildGroup = new THREE.Group();
   private readonly colliderMat = new THREE.MeshBasicMaterial({ visible: false });
   private readonly unitBox = new THREE.BoxGeometry(1, 1, 1);
 
-  private readonly swayingTrees: SwayingTree[] = [];
-  private readonly streetlamps: StreetlampInstance[] = [];
+  private readonly liteOcean: LightweightCoastalOcean;
+  private reflectiveWater: Water | null = null;
+  private useReflectiveWater = false;
+  private waterFrameCount = 0;
+
+  private readonly lampPositions: THREE.Vector3[] = [];
   private readonly activeLampPointLights: THREE.PointLight[] = [];
+  private lampHalosInst: THREE.InstancedMesh | null = null;
+  private lampPoolsInst: THREE.InstancedMesh | null = null;
   private shorelineFoamMesh!: THREE.Mesh;
   private elapsed = 0;
 
+  // Zero-GC scratch slots for finding top-3 closest streetlamps
+  private readonly bestIdx = [-1, -1, -1];
+  private readonly bestDistSq = [Infinity, Infinity, Infinity];
+
   constructor(scene: THREE.Scene, assets: AssetManager) {
     this.assets = assets;
+    this.visualGroup.matrixAutoUpdate = false;
+    this.visualGroup.updateMatrix();
     scene.add(this.visualGroup);
 
-    // Pool of 6 real dynamic PointLights assigned to nearest streetlamps each frame for 60 FPS mobile PBR lighting
-    for (let i = 0; i < 6; i++) {
-      const pl = new THREE.PointLight(0xffbd6b, 0, 22, 1.7);
+    // Strictly 3 dynamic PointLights assigned to the 3 nearest streetlamps at night
+    for (let i = 0; i < LAMP_POINT_LIGHT_POOL; i++) {
+      const pl = new THREE.PointLight(0xffbd6b, 0, 24, 1.65);
       pl.castShadow = false;
       scene.add(pl);
       this.activeLampPointLights.push(pl);
     }
 
+    // 1. Build all static terrain, roads, promenade, seawall, pier & architecture into staticBuildGroup
     this.buildBaseTerrainAndShoreline();
     this.buildRoadAndSidewalkNetwork();
     this.buildPromenadeSeawallStairsAndPier();
-    this.buildOceanWater();
-    this.buildNeighbourhoodAndTownBuildings();
-    this.buildTreesBenchesAndStreetlamps();
-    this.buildWorldBoundaryColliders();
+    const patioTableTops = this.buildNeighbourhoodAndTownBuildings();
 
-    // Compute world matrices before building Octree
+    // 2. Collapse thousands of static world meshes into ~30 single merged meshes by material!
+    mergeStaticHierarchy(this.staticBuildGroup, this.visualGroup);
+    this.staticBuildGroup.clear();
+
+    // 3. Build repeated world props as GPU InstancedMeshes (streetlamps, benches, trees, boulders)
+    this.buildInstancedStreetlamps();
+    this.buildInstancedBenches();
+    this.buildInstancedTrees();
+    this.buildInstancedCoastalRocks();
+    this.populateHeroCafeProps(patioTableTops);
+
+    // 4. Lightweight single-pass ocean shader (default on Low & Medium — zero second render pass!)
+    this.liteOcean = new LightweightCoastalOcean(this.assets.waterNormalsTexture);
+    this.visualGroup.add(this.liteOcean.mesh);
+
+    // 5. Build simplified invisible Octree collision world
+    this.buildWorldBoundaryColliders();
     this.collisionGroup.updateMatrixWorld(true);
     this.worldOctree.fromGraphNode(this.collisionGroup);
+
+    // Free temporary collider meshes after Octree triangle tree is built
+    this.collisionGroup.traverse((obj) => {
+      if ((obj as THREE.Mesh).isMesh) {
+        const m = obj as THREE.Mesh;
+        if (m.geometry !== this.unitBox) m.geometry.dispose();
+      }
+    });
+    this.unitBox.dispose();
+    this.collisionGroup.clear();
+  }
+
+  public setQuality(quality: QualityPreset): void {
+    const wantsReflective = quality === 'high' || quality === 'ultra';
+    this.useReflectiveWater = wantsReflective;
+
+    if (wantsReflective && !this.reflectiveWater) {
+      this.createThrottledReflectiveWater();
+    }
+
+    this.liteOcean.mesh.visible = !wantsReflective;
+    if (this.reflectiveWater) {
+      this.reflectiveWater.visible = wantsReflective;
+    }
   }
 
   public update(
@@ -74,83 +122,162 @@ export class CoastalEnvironment {
     windStrength: number,
     sunDirection: THREE.Vector3,
     sunWaterColor: THREE.Color,
-    deepWaterColor: THREE.Color
+    deepWaterColor: THREE.Color,
+    skyReflColor: THREE.Color,
+    horizonReflColor: THREE.Color,
+    fogColor: THREE.Color,
+    fogDensity: number
   ): void {
     this.elapsed += dt;
+    this.waterFrameCount++;
 
-    // 1. Animate Three.js Water shader waves & dynamic sun/moon reflection
-    const waterUniforms = this.water.material.uniforms;
-    const waveSpeed = 0.42 + windStrength * 0.55;
-    waterUniforms['time'].value += dt * waveSpeed;
-    waterUniforms['sunDirection'].value.copy(sunDirection).normalize();
-    waterUniforms['sunColor'].value.copy(sunWaterColor);
-    waterUniforms['waterColor'].value.copy(deepWaterColor);
-    waterUniforms['distortionScale'].value = THREE.MathUtils.lerp(2.4, 5.8, windStrength);
+    // 1. Update active ocean shader (Zero-GC!)
+    if (this.useReflectiveWater && this.reflectiveWater) {
+      const u = this.reflectiveWater.material.uniforms;
+      u['time'].value += dt * (0.42 + windStrength * 0.55);
+      u['sunDirection'].value.copy(sunDirection).normalize();
+      u['sunColor'].value.copy(sunWaterColor);
+      u['waterColor'].value.copy(deepWaterColor);
+      u['distortionScale'].value = THREE.MathUtils.lerp(2.4, 5.4, windStrength);
+    } else {
+      this.liteOcean.update(
+        dt,
+        windStrength,
+        sunDirection,
+        sunWaterColor,
+        deepWaterColor,
+        skyReflColor,
+        horizonReflColor,
+        fogColor,
+        fogDensity
+      );
+    }
 
-    // 2. Animate shoreline wave-foam ribbon washing gently onto wet sand
+    // 2. GPU wind sway for all 38 instanced trees (2 scalar uniform writes, zero JS loops!)
+    this.assets.updateFoliageWind(dt, windStrength);
+
+    // 3. Animate shoreline foam strip washing gently onto wet sand
     if (this.shorelineFoamMesh) {
       const surge = Math.sin(this.elapsed * 0.95) * 0.85 + Math.sin(this.elapsed * 1.7) * 0.3;
-      this.shorelineFoamMesh.position.z = WATERLINE_Z - 0.6 + surge;
-      this.shorelineFoamMesh.position.y = Math.max(0.03, getTownProfileY(this.shorelineFoamMesh.position.z) + 0.035);
+      const newZ = WATERLINE_Z - 0.6 + surge;
+      this.shorelineFoamMesh.position.z = newZ;
+      this.shorelineFoamMesh.position.y = Math.max(0.03, getTownProfileY(newZ) + 0.035);
       const foamMat = this.shorelineFoamMesh.material as THREE.MeshBasicMaterial;
       const pulse = 0.48 + Math.sin(this.elapsed * 0.95 + 0.7) * 0.22 + windStrength * 0.18;
       foamMat.opacity = THREE.MathUtils.clamp(pulse * (1.0 - nightFactor * 0.45), 0.16, 0.85);
       this.assets.shorelineFoamTexture.offset.x = this.elapsed * 0.018;
     }
 
-    // 3. Animate swaying coastal trees in wind
-    const swayBase = 0.016 + windStrength * 0.065;
-    for (const tree of this.swayingTrees) {
-      const t = this.elapsed * (1.35 + windStrength * 1.4) + tree.phase;
-      tree.crown.rotation.z = Math.sin(t) * swayBase * tree.ampScale;
-      tree.crown.rotation.x = Math.cos(t * 0.78) * swayBase * 0.7 * tree.ampScale;
-    }
+    // 4. Zero-GC Top-3 nearest streetlamp PointLight assignment + daytime halo/pool culling
+    const lampsOn = nightFactor > 0.02;
+    if (this.lampHalosInst) this.lampHalosInst.visible = lampsOn;
+    if (this.lampPoolsInst) this.lampPoolsInst.visible = lampsOn;
 
-    // 4. Assign the 6 real PointLights to the 6 closest streetlamps when dusk/night is active
-    if (nightFactor <= 0.02) {
-      for (const pl of this.activeLampPointLights) {
-        if (pl.intensity !== 0) pl.intensity = 0;
+    if (!lampsOn) {
+      for (let i = 0; i < LAMP_POINT_LIGHT_POOL; i++) {
+        if (this.activeLampPointLights[i].intensity !== 0) {
+          this.activeLampPointLights[i].intensity = 0;
+        }
       }
       return;
     }
 
-    // Find 6 closest streetlamps to player without allocating large arrays
-    const ranked = this.streetlamps
-      .map((lamp) => ({
-        lamp,
-        distSq: lamp.bulbWorldPos.distanceToSquared(playerPos),
-      }))
-      .sort((a, b) => a.distSq - b.distSq);
+    this.bestIdx[0] = this.bestIdx[1] = this.bestIdx[2] = -1;
+    this.bestDistSq[0] = this.bestDistSq[1] = this.bestDistSq[2] = Infinity;
 
-    for (let i = 0; i < this.activeLampPointLights.length; i++) {
+    const px = playerPos.x;
+    const py = playerPos.y;
+    const pz = playerPos.z;
+
+    for (let i = 0; i < this.lampPositions.length; i++) {
+      const lp = this.lampPositions[i];
+      const dx = lp.x - px;
+      const dy = lp.y - py;
+      const dz = lp.z - pz;
+      const dSq = dx * dx + dy * dy + dz * dz;
+
+      if (dSq < this.bestDistSq[0]) {
+        this.bestDistSq[2] = this.bestDistSq[1];
+        this.bestIdx[2] = this.bestIdx[1];
+        this.bestDistSq[1] = this.bestDistSq[0];
+        this.bestIdx[1] = this.bestIdx[0];
+        this.bestDistSq[0] = dSq;
+        this.bestIdx[0] = i;
+      } else if (dSq < this.bestDistSq[1]) {
+        this.bestDistSq[2] = this.bestDistSq[1];
+        this.bestIdx[2] = this.bestIdx[1];
+        this.bestDistSq[1] = dSq;
+        this.bestIdx[1] = i;
+      } else if (dSq < this.bestDistSq[2]) {
+        this.bestDistSq[2] = dSq;
+        this.bestIdx[2] = i;
+      }
+    }
+
+    const intensity = nightFactor * 26.0;
+    for (let i = 0; i < LAMP_POINT_LIGHT_POOL; i++) {
       const pl = this.activeLampPointLights[i];
-      const entry = ranked[i];
-      if (entry) {
-        pl.position.copy(entry.lamp.bulbWorldPos);
-        pl.position.y -= 0.25;
-        pl.intensity = nightFactor * 26.0;
+      const idx = this.bestIdx[i];
+      if (idx >= 0) {
+        const lp = this.lampPositions[idx];
+        pl.position.set(lp.x, lp.y - 0.25, lp.z);
+        pl.intensity = intensity;
       } else {
         pl.intensity = 0;
       }
     }
   }
 
+  private createThrottledReflectiveWater(): void {
+    const waterGeo = new THREE.PlaneGeometry(4600, 4600);
+    const water = new Water(waterGeo, {
+      textureWidth: 256,
+      textureHeight: 256,
+      waterNormals: this.assets.waterNormalsTexture,
+      sunDirection: new THREE.Vector3(0.4, 0.35, 0.85).normalize(),
+      sunColor: 0xffd79e,
+      waterColor: 0x094a68,
+      distortionScale: 2.8,
+      fog: true,
+    });
+    water.rotation.x = -Math.PI * 0.5;
+    water.position.set(0, 0.0, 2348.0);
+    water.castShadow = false;
+    water.receiveShadow = false;
+    water.matrixAutoUpdate = false;
+    water.updateMatrix();
+
+    // Throttle expensive Water planar reflection pass to every 2nd frame on High/Ultra
+    const originalOnBeforeRender = water.onBeforeRender;
+    let hasRenderedOnce = false;
+    water.onBeforeRender = (renderer, scene, camera, geometry, material, group) => {
+      if (!hasRenderedOnce || (this.waterFrameCount & 1) === 0) {
+        hasRenderedOnce = true;
+        originalOnBeforeRender.call(water, renderer, scene, camera, geometry, material, group);
+      }
+    };
+
+    this.reflectiveWater = water;
+    this.visualGroup.add(water);
+  }
+
   private buildBaseTerrainAndShoreline(): void {
-    // 1. Main Land Terrain (z = -114 to +40, x = -112 to +112)
-    const landGeo = new THREE.PlaneGeometry(224, 154, 96, 76);
+    // 1. Main Land Terrain (z = -114 to +40, x = -112 to +112) — optimized vertex density, castShadow = false
+    const landGeo = new THREE.PlaneGeometry(224, 154, 48, 38);
     landGeo.rotateX(-Math.PI * 0.5);
     const landPos = landGeo.attributes.position;
     for (let i = 0; i < landPos.count; i++) {
       const x = landPos.getX(i);
-      const z = landPos.getZ(i) - 37.0; // shift [-77..+77] -> [-114..+40]
+      const z = landPos.getZ(i) - 37.0;
       landPos.setZ(i, z);
       landPos.setY(i, getTerrainHeight(x, z));
     }
     landGeo.computeVertexNormals();
 
     const landMesh = new THREE.Mesh(landGeo, this.assets.materials.grass);
+    landMesh.castShadow = false;
     landMesh.receiveShadow = true;
-    this.visualGroup.add(landMesh);
+    this.staticBuildGroup.add(landMesh);
 
     const landColGeo = new THREE.PlaneGeometry(224, 154, 27, 29);
     landColGeo.rotateX(-Math.PI * 0.5);
@@ -164,20 +291,21 @@ export class CoastalEnvironment {
     this.collisionGroup.add(new THREE.Mesh(landColGeo, this.colliderMat));
 
     // 2. Sandy Shoreline Beach & Seabed (z = +40 to +82, x = -112 to +112)
-    const beachGeo = new THREE.PlaneGeometry(224, 42, 88, 28);
+    const beachGeo = new THREE.PlaneGeometry(224, 42, 44, 16);
     beachGeo.rotateX(-Math.PI * 0.5);
     const bPos = beachGeo.attributes.position;
     for (let i = 0; i < bPos.count; i++) {
       const x = bPos.getX(i);
-      const z = bPos.getZ(i) + 61.0; // [-21..+21] -> [+40..+82]
+      const z = bPos.getZ(i) + 61.0;
       bPos.setZ(i, z);
       bPos.setY(i, getTerrainHeight(x, z));
     }
     beachGeo.computeVertexNormals();
 
     const beachMesh = new THREE.Mesh(beachGeo, this.assets.materials.sandDry);
+    beachMesh.castShadow = false;
     beachMesh.receiveShadow = true;
-    this.visualGroup.add(beachMesh);
+    this.staticBuildGroup.add(beachMesh);
 
     const beachColGeo = new THREE.PlaneGeometry(224, 42, 23, 9);
     beachColGeo.rotateX(-Math.PI * 0.5);
@@ -191,7 +319,7 @@ export class CoastalEnvironment {
     this.collisionGroup.add(new THREE.Mesh(beachColGeo, this.colliderMat));
 
     // Glossy darkened wet-sand band where waves lap (z = 54.5 to 61.5, x = -90 to +90)
-    const wetGeo = new THREE.PlaneGeometry(180, 7.2, 60, 8);
+    const wetGeo = new THREE.PlaneGeometry(180, 7.2, 32, 4);
     wetGeo.rotateX(-Math.PI * 0.5);
     const wPos = wetGeo.attributes.position;
     for (let i = 0; i < wPos.count; i++) {
@@ -202,11 +330,12 @@ export class CoastalEnvironment {
     }
     wetGeo.computeVertexNormals();
     const wetMesh = new THREE.Mesh(wetGeo, this.assets.materials.sandWet);
+    wetMesh.castShadow = false;
     wetMesh.receiveShadow = true;
-    this.visualGroup.add(wetMesh);
+    this.staticBuildGroup.add(wetMesh);
 
-    // Animated shoreline surf foam ribbon
-    const foamGeo = new THREE.PlaneGeometry(184, 3.4, 64, 2);
+    // Animated shoreline surf foam ribbon (kept directly in visualGroup since it surges smoothly)
+    const foamGeo = new THREE.PlaneGeometry(184, 3.4, 24, 1);
     foamGeo.rotateX(-Math.PI * 0.5);
     const foamMat = new THREE.MeshBasicMaterial({
       map: this.assets.shorelineFoamTexture,
@@ -216,58 +345,27 @@ export class CoastalEnvironment {
     });
     this.shorelineFoamMesh = new THREE.Mesh(foamGeo, foamMat);
     this.shorelineFoamMesh.position.set(0, 0.05, WATERLINE_Z - 0.5);
+    this.shorelineFoamMesh.castShadow = false;
+    this.shorelineFoamMesh.receiveShadow = false;
     this.visualGroup.add(this.shorelineFoamMesh);
-
-    // Decorative natural coastal boulders framing East & West headland coves
-    const rockGeo = new THREE.DodecahedronGeometry(1, 1);
-    const rockPlacements: [number, number, number, number, number][] = [
-      [-92, 46, 3.8, 2.2, 3.4],
-      [-86, 53, 2.6, 1.5, 2.4],
-      [-95, 58, 4.5, 2.8, 4.1],
-      [-80, 59, 1.9, 1.1, 1.8],
-      [92, 46, 3.9, 2.4, 3.5],
-      [87, 54, 2.8, 1.6, 2.5],
-      [96, 59, 4.8, 3.0, 4.2],
-      [81, 60, 2.1, 1.2, 1.9],
-    ];
-    for (const [rx, rz, sx, sy, sz] of rockPlacements) {
-      const ry = getTerrainHeight(rx, rz);
-      const rock = new THREE.Mesh(rockGeo, this.assets.materials.cliffRock);
-      rock.position.set(rx, ry + sy * 0.35, rz);
-      rock.scale.set(sx, sy, sz);
-      rock.rotation.set(rx * 0.1, rz * 0.2, 0.15);
-      rock.castShadow = true;
-      rock.receiveShadow = true;
-      this.visualGroup.add(rock);
-      this.addBoxCollider(rx, ry + sy * 0.4, rz, sx * 1.5, sy * 1.5, sz * 1.5);
-    }
   }
 
   private buildRoadAndSidewalkNetwork(): void {
-    // 1. North-South Roads (contoured smoothly along Z!)
-    // Central Coastal Avenue: x = 0, z = -98 to +24, width = 9.0m
     this.buildContouredNSRoad(0, -98, PROMENADE_START_Z, 9.0, 2.8, true);
-    // West Cliff Lane: x = -52, z = -90 to +24, width = 7.4m
     this.buildContouredNSRoad(-52, -90, PROMENADE_START_Z, 7.4, 2.1, false);
-    // East Bay Lane: x = +52, z = -90 to +24, width = 7.4m
     this.buildContouredNSRoad(52, -90, PROMENADE_START_Z, 7.4, 2.1, false);
 
-    // 2. East-West Streets (on flat terraces!)
-    // Town Main Street: z = -15, x = -84 to +84, width = 10.0m, 3.0m curbed sidewalks
     this.buildFlatEWRoad(-84, 84, -15.0, 10.0, 3.1, [-52, 0, 52], true);
-    // Residential Cypress Way: z = -52, x = -78 to +78, width = 7.6m
     this.buildFlatEWRoad(-78, 78, -52.0, 7.6, 2.0, [-52, 0, 52], false);
-    // Residential Harborview Lane: z = -84, x = -78 to +78, width = 7.6m
     this.buildFlatEWRoad(-78, 78, -84.0, 7.6, 2.0, [-52, 0, 52], false);
 
-    // 3. Crisp White Zebra Crosswalks at Town & Neighbourhood Intersections
     this.buildCrosswalk(0, -21.2, 8.4, false);
     this.buildCrosswalk(0, -8.8, 8.4, false);
     this.buildCrosswalk(-6.2, -15.0, 9.2, true);
     this.buildCrosswalk(6.2, -15.0, 9.2, true);
     this.buildCrosswalk(-52, -21.0, 6.8, false);
     this.buildCrosswalk(52, -21.0, 6.8, false);
-    this.buildCrosswalk(0, 22.2, 8.4, false); // Promenade waterfront crossing
+    this.buildCrosswalk(0, 22.2, 8.4, false);
     this.buildCrosswalk(0, -47.0, 7.4, false);
     this.buildCrosswalk(0, -57.0, 7.4, false);
   }
@@ -281,8 +379,8 @@ export class CoastalEnvironment {
     withDashedLine: boolean
   ): void {
     const length = zEnd - zStart;
-    const segsZ = Math.ceil(length / 1.5);
-    const roadGeo = new THREE.PlaneGeometry(roadWidth, length, 2, segsZ);
+    const segsZ = Math.ceil(length / 2.5);
+    const roadGeo = new THREE.PlaneGeometry(roadWidth, length, 1, segsZ);
     roadGeo.rotateX(-Math.PI * 0.5);
     const pos = roadGeo.attributes.position;
     for (let i = 0; i < pos.count; i++) {
@@ -293,10 +391,10 @@ export class CoastalEnvironment {
     }
     roadGeo.computeVertexNormals();
     const roadMesh = new THREE.Mesh(roadGeo, this.assets.materials.asphalt);
+    roadMesh.castShadow = false;
     roadMesh.receiveShadow = true;
-    this.visualGroup.add(roadMesh);
+    this.staticBuildGroup.add(roadMesh);
 
-    // Dashed centerline skipping EW intersections (-84, -52, -15)
     if (withDashedLine) {
       const ewCrossZ = [-84, -52, -15];
       for (let z = zStart + 3; z < zEnd - 3; z += 4.2) {
@@ -312,12 +410,12 @@ export class CoastalEnvironment {
         }
         dashGeo.computeVertexNormals();
         const dash = new THREE.Mesh(dashGeo, this.assets.materials.roadYellowMarking);
+        dash.castShadow = false;
         dash.receiveShadow = true;
-        this.visualGroup.add(dash);
+        this.staticBuildGroup.add(dash);
       }
     }
 
-    // Raised curbed sidewalks segmented neatly between EW street intersections
     const intervals: [number, number][] = [
       [zStart, -88.2],
       [-79.8, -56.2],
@@ -343,10 +441,9 @@ export class CoastalEnvironment {
     curbH: number
   ): void {
     const len = zEnd - zStart;
-    const segs = Math.max(4, Math.ceil(len / 2.0));
+    const segs = Math.max(4, Math.ceil(len / 3.0));
 
-    // Top walkable slab + smooth beveled ramp ends for ADA curb cuts
-    const topGeo = new THREE.PlaneGeometry(width, len, 2, segs);
+    const topGeo = new THREE.PlaneGeometry(width, len, 1, segs);
     topGeo.rotateX(-Math.PI * 0.5);
     const p = topGeo.attributes.position;
     for (let i = 0; i < p.count; i++) {
@@ -359,8 +456,9 @@ export class CoastalEnvironment {
     }
     topGeo.computeVertexNormals();
     const topMesh = new THREE.Mesh(topGeo, this.assets.materials.sidewalk);
+    topMesh.castShadow = false;
     topMesh.receiveShadow = true;
-    this.visualGroup.add(topMesh);
+    this.staticBuildGroup.add(topMesh);
 
     const colGeo = new THREE.PlaneGeometry(width, len, 1, Math.min(6, segs));
     colGeo.rotateX(-Math.PI * 0.5);
@@ -375,13 +473,12 @@ export class CoastalEnvironment {
     }
     this.collisionGroup.add(new THREE.Mesh(colGeo, this.colliderMat));
 
-    // Curb vertical side ribbons
     for (const edge of [-1, 1]) {
       const sideGeo = new THREE.PlaneGeometry(len, curbH, segs, 1);
       sideGeo.rotateY(edge > 0 ? Math.PI * 0.5 : -Math.PI * 0.5);
       const sp = sideGeo.attributes.position;
       for (let i = 0; i < sp.count; i++) {
-        const localY = sp.getY(i); // [-curbH/2 .. +curbH/2]
+        const localY = sp.getY(i);
         const z = sp.getZ(i) + (zStart + zEnd) * 0.5;
         sp.setZ(i, z);
         sp.setX(i, centerX + edge * width * 0.5);
@@ -392,8 +489,9 @@ export class CoastalEnvironment {
       }
       sideGeo.computeVertexNormals();
       const curbMesh = new THREE.Mesh(sideGeo, this.assets.materials.curb);
+      curbMesh.castShadow = false;
       curbMesh.receiveShadow = true;
-      this.visualGroup.add(curbMesh);
+      this.staticBuildGroup.add(curbMesh);
     }
   }
 
@@ -413,10 +511,10 @@ export class CoastalEnvironment {
     roadGeo.rotateX(-Math.PI * 0.5);
     const roadMesh = new THREE.Mesh(roadGeo, this.assets.materials.asphalt);
     roadMesh.position.set((xStart + xEnd) * 0.5, baseY + 0.032, centerZ);
+    roadMesh.castShadow = false;
     roadMesh.receiveShadow = true;
-    this.visualGroup.add(roadMesh);
+    this.staticBuildGroup.add(roadMesh);
 
-    // Center dashed lane markings skipping NS intersections
     for (let x = xStart + 4; x < xEnd - 4; x += 4.4) {
       if (nsCrossingsX.some((cx) => Math.abs(x - cx) < 6.8)) continue;
       const dash = new THREE.Mesh(
@@ -425,11 +523,11 @@ export class CoastalEnvironment {
       );
       dash.rotation.x = -Math.PI * 0.5;
       dash.position.set(x, baseY + 0.046, centerZ);
+      dash.castShadow = false;
       dash.receiveShadow = true;
-      this.visualGroup.add(dash);
+      this.staticBuildGroup.add(dash);
     }
 
-    // Sidewalk segments between NS roads
     const cuts = [xStart, -57.8, -46.2, -6.8, 6.8, 46.2, 57.8, xEnd];
     const curbH = 0.13;
     for (let i = 0; i < cuts.length; i += 2) {
@@ -445,8 +543,9 @@ export class CoastalEnvironment {
           this.assets.materials.sidewalk
         );
         sw.position.set(cx, baseY + 0.025 + curbH * 0.5, cz);
+        sw.castShadow = false;
         sw.receiveShadow = true;
-        this.visualGroup.add(sw);
+        this.staticBuildGroup.add(sw);
         this.addBoxCollider(cx, baseY + 0.025 + curbH * 0.5, cz, span, curbH, sidewalkWidth);
       }
     }
@@ -468,17 +567,17 @@ export class CoastalEnvironment {
       );
       stripe.rotation.x = -Math.PI * 0.5;
       stripe.position.set(x, y, z);
+      stripe.castShadow = false;
       stripe.receiveShadow = true;
-      this.visualGroup.add(stripe);
+      this.staticBuildGroup.add(stripe);
     }
   }
 
   private buildPromenadeSeawallStairsAndPier(): void {
     const promY = 2.6;
-    const promDepth = SEAWALL_Z - PROMENADE_START_Z; // 16m
-    const promCenterZ = (PROMENADE_START_Z + SEAWALL_Z) * 0.5; // +32m
+    const promDepth = SEAWALL_Z - PROMENADE_START_Z;
+    const promCenterZ = (PROMENADE_START_Z + SEAWALL_Z) * 0.5;
 
-    // 1. Timber Coastal Boardwalk Wings (West: -88..-18, East: +18..+88) + Central Stone Plaza (-18..+18)
     for (const [xa, xb, mat] of [
       [-88, -18, this.assets.materials.boardwalkWood],
       [-18, 18, this.assets.materials.plazaStone],
@@ -487,59 +586,45 @@ export class CoastalEnvironment {
       const w = xb - xa;
       const deck = new THREE.Mesh(new THREE.BoxGeometry(w, 0.14, promDepth), mat);
       deck.position.set((xa + xb) * 0.5, promY + 0.02, promCenterZ);
+      deck.castShadow = false;
       deck.receiveShadow = true;
-      this.visualGroup.add(deck);
+      this.staticBuildGroup.add(deck);
       this.addBoxCollider((xa + xb) * 0.5, promY + 0.02, promCenterZ, w, 0.14, promDepth);
     }
 
-    // Decorative Promenade Compass Plaza Ring at (0, promY + 0.095, 32)
     const ringOuter = new THREE.Mesh(
-      new THREE.RingGeometry(4.2, 4.65, 48),
+      new THREE.RingGeometry(4.2, 4.65, 36),
       this.assets.materials.darkMetal
     );
     ringOuter.rotation.x = -Math.PI * 0.5;
     ringOuter.position.set(0, promY + 0.095, 32.0);
-    this.visualGroup.add(ringOuter);
+    ringOuter.castShadow = false;
+    ringOuter.receiveShadow = true;
+    this.staticBuildGroup.add(ringOuter);
 
     const ringInner = new THREE.Mesh(
-      new THREE.CircleGeometry(1.6, 32),
+      new THREE.CircleGeometry(1.6, 24),
       this.assets.materials.seawallStone
     );
     ringInner.rotation.x = -Math.PI * 0.5;
     ringInner.position.set(0, promY + 0.095, 32.0);
-    this.visualGroup.add(ringInner);
+    ringInner.castShadow = false;
+    ringInner.receiveShadow = true;
+    this.staticBuildGroup.add(ringInner);
 
-    // 2. Vertical Stone Seawall Retention Face along z = SEAWALL_Z (40.0m) from y = 0.9m up to y = 2.68m
-    const wallH = 1.85;
+    // Vertical Stone Seawall Retention Face
     const seawallFace = new THREE.Mesh(
-      new THREE.BoxGeometry(178, wallH, 0.55),
+      new THREE.BoxGeometry(178, 1.85, 0.55),
       this.assets.materials.seawallStone
     );
     seawallFace.position.set(0, 1.74, SEAWALL_Z - 0.15);
     seawallFace.castShadow = true;
     seawallFace.receiveShadow = true;
-    this.visualGroup.add(seawallFace);
+    this.staticBuildGroup.add(seawallFace);
 
-    // Seawall stone coping & brushed-metal oceanfront railings (skipping stair & pier openings!)
     const railSegStart = -88;
     const railSegEnd = 88;
     let curX = railSegStart;
-    const step = 1.0;
-    while (curX < railSegEnd) {
-      if (isSeawallOpening(curX + step * 0.5)) {
-        curX += step;
-        continue;
-      }
-      let spanEnd = curX + step;
-      while (spanEnd < railSegEnd && !isSeawallOpening(spanEnd + step * 0.5)) {
-        spanEnd += step;
-      }
-      this.buildSeawallRailingSpan(curX, spanEnd, SEAWALL_Z - 0.12, promY + 0.08);
-      curX = spanEnd;
-    }
-
-    // Also add seawall drop-off collider along non-opening spans so player never accidentally walks off the 1.44m seawall ledge
-    curX = railSegStart;
     while (curX < railSegEnd) {
       if (isSeawallOpening(curX + 0.5)) {
         curX += 1.0;
@@ -549,12 +634,13 @@ export class CoastalEnvironment {
       while (spanEnd < railSegEnd && !isSeawallOpening(spanEnd + 0.5)) {
         spanEnd += 1.0;
       }
+      this.buildSeawallRailingSpan(curX, spanEnd, SEAWALL_Z - 0.12, promY + 0.08);
       const spanW = spanEnd - curX;
       this.addBoxCollider((curX + spanEnd) * 0.5, 2.25, SEAWALL_Z - 0.05, spanW, 3.0, 0.55);
       curX = spanEnd;
     }
 
-    // 3. Three Grand Stone & Timber Staircases leading down to Sandy Shoreline
+    // 3 Grand Stone Staircases leading down to Sandy Shoreline
     for (const st of BEACH_STAIRS) {
       const stepDepth = (st.zEnd - st.zStart) / st.steps;
       const stepDrop = (st.yTop - st.yBottom) / st.steps;
@@ -567,13 +653,12 @@ export class CoastalEnvironment {
           new THREE.BoxGeometry(st.width, blockH, stepDepth + 0.04),
           s % 2 === 0 ? this.assets.materials.plazaStone : this.assets.materials.seawallStone
         );
-        stepMesh.position.set(st.centerX, (st.yBottom - 0.35) + blockH * 0.5, treadZ);
-        stepMesh.castShadow = true;
+        stepMesh.position.set(st.centerX, st.yBottom - 0.35 + blockH * 0.5, treadZ);
+        stepMesh.castShadow = false;
         stepMesh.receiveShadow = true;
-        this.visualGroup.add(stepMesh);
+        this.staticBuildGroup.add(stepMesh);
       }
 
-      // Smooth angled ramp collider matching exact stair slope so player glides up/down stairs effortlessly!
       const run = st.zEnd - st.zStart;
       const rise = st.yTop - st.yBottom;
       const slopeLen = Math.hypot(run, rise);
@@ -590,7 +675,6 @@ export class CoastalEnvironment {
       rampCollider.rotation.x = slopeAngle;
       this.collisionGroup.add(rampCollider);
 
-      // Stone cheek-walls & brushed steel handrails flanking each staircase
       for (const side of [-1, 1]) {
         const rx = st.centerX + side * (st.width * 0.5 + 0.14);
         const rail = new THREE.Mesh(
@@ -599,10 +683,10 @@ export class CoastalEnvironment {
         );
         rail.position.set(rx, (st.yTop + st.yBottom) * 0.5 + 0.88, (st.zStart + st.zEnd) * 0.5);
         rail.rotation.x = slopeAngle;
-        rail.castShadow = true;
-        this.visualGroup.add(rail);
+        rail.castShadow = false;
+        rail.receiveShadow = true;
+        this.staticBuildGroup.add(rail);
 
-        // Cheek wall + rail posts + collider
         for (const t of [0.05, 0.5, 0.95]) {
           const pz = st.zStart + run * t;
           const py = st.yTop - rise * t;
@@ -611,8 +695,8 @@ export class CoastalEnvironment {
             this.assets.materials.darkMetal
           );
           post.position.set(rx, py + 0.46, pz);
-          post.castShadow = true;
-          this.visualGroup.add(post);
+          post.castShadow = false;
+          this.staticBuildGroup.add(post);
         }
         const sideGuard = new THREE.Mesh(
           new THREE.BoxGeometry(0.24, 1.3, slopeLen),
@@ -624,7 +708,7 @@ export class CoastalEnvironment {
       }
     }
 
-    // 4. Scenic Wooden Ocean Viewing Pier (extending from z = 40 to z = 72 over the waves!)
+    // Scenic Wooden Ocean Viewing Pier
     const pierLen = PIER_SPEC.zEnd - PIER_SPEC.zStart;
     const pierCenterZ = (PIER_SPEC.zStart + PIER_SPEC.zEnd) * 0.5;
     const pierDeck = new THREE.Mesh(
@@ -634,7 +718,7 @@ export class CoastalEnvironment {
     pierDeck.position.set(PIER_SPEC.centerX, PIER_SPEC.deckY - 0.03, pierCenterZ);
     pierDeck.castShadow = true;
     pierDeck.receiveShadow = true;
-    this.visualGroup.add(pierDeck);
+    this.staticBuildGroup.add(pierDeck);
     this.addBoxCollider(
       PIER_SPEC.centerX,
       PIER_SPEC.deckY - 0.03,
@@ -644,8 +728,7 @@ export class CoastalEnvironment {
       pierLen
     );
 
-    // Timber pier pilings driven into beach & ocean floor
-    const pilingGeo = new THREE.CylinderGeometry(0.2, 0.22, 6.2, 10);
+    const pilingGeo = new THREE.CylinderGeometry(0.2, 0.22, 6.2, 8);
     for (let pz = PIER_SPEC.zStart + 2.5; pz <= PIER_SPEC.zEnd - 0.8; pz += 5.5) {
       for (const side of [-1, 1]) {
         const piling = new THREE.Mesh(pilingGeo, this.assets.materials.darkWood);
@@ -654,12 +737,12 @@ export class CoastalEnvironment {
           PIER_SPEC.deckY - 3.1,
           pz
         );
-        piling.castShadow = true;
-        this.visualGroup.add(piling);
+        piling.castShadow = false;
+        piling.receiveShadow = true;
+        this.staticBuildGroup.add(piling);
       }
     }
 
-    // Pier left/right/end protective timber & cable railings + Octree colliders
     const pierRailH = 1.05;
     for (const side of [-1, 1]) {
       const rx = PIER_SPEC.centerX + side * (PIER_SPEC.width * 0.5 - 0.08);
@@ -668,15 +751,15 @@ export class CoastalEnvironment {
         this.assets.materials.darkWood
       );
       topRail.position.set(rx, PIER_SPEC.deckY + pierRailH, pierCenterZ);
-      topRail.castShadow = true;
-      this.visualGroup.add(topRail);
+      topRail.castShadow = false;
+      this.staticBuildGroup.add(topRail);
 
       const midRail = new THREE.Mesh(
         new THREE.BoxGeometry(0.05, 0.05, pierLen),
         this.assets.materials.brushedSteel
       );
       midRail.position.set(rx, PIER_SPEC.deckY + pierRailH * 0.52, pierCenterZ);
-      this.visualGroup.add(midRail);
+      this.staticBuildGroup.add(midRail);
 
       for (let pz = PIER_SPEC.zStart + 0.5; pz <= PIER_SPEC.zEnd; pz += 3.2) {
         const post = new THREE.Mesh(
@@ -684,20 +767,19 @@ export class CoastalEnvironment {
           this.assets.materials.darkWood
         );
         post.position.set(rx, PIER_SPEC.deckY + pierRailH * 0.5, pz);
-        post.castShadow = true;
-        this.visualGroup.add(post);
+        post.castShadow = false;
+        this.staticBuildGroup.add(post);
       }
 
       this.addBoxCollider(rx, PIER_SPEC.deckY + 0.6, pierCenterZ, 0.25, 1.35, pierLen);
     }
 
-    // Pier seaward end railing + collider
     const endRail = new THREE.Mesh(
       new THREE.BoxGeometry(PIER_SPEC.width, 0.08, 0.1),
       this.assets.materials.darkWood
     );
     endRail.position.set(PIER_SPEC.centerX, PIER_SPEC.deckY + pierRailH, PIER_SPEC.zEnd - 0.06);
-    this.visualGroup.add(endRail);
+    this.staticBuildGroup.add(endRail);
     const endMidRail = new THREE.Mesh(
       new THREE.BoxGeometry(PIER_SPEC.width, 0.05, 0.05),
       this.assets.materials.brushedSteel
@@ -707,7 +789,7 @@ export class CoastalEnvironment {
       PIER_SPEC.deckY + pierRailH * 0.52,
       PIER_SPEC.zEnd - 0.06
     );
-    this.visualGroup.add(endMidRail);
+    this.staticBuildGroup.add(endMidRail);
     this.addBoxCollider(
       PIER_SPEC.centerX,
       PIER_SPEC.deckY + 0.6,
@@ -724,24 +806,22 @@ export class CoastalEnvironment {
     const cx = (x1 + x2) * 0.5;
     const railH = 1.02;
 
-    // Low stone plinth curb
     const curb = new THREE.Mesh(
       new THREE.BoxGeometry(span, 0.24, 0.34),
       this.assets.materials.seawallStone
     );
     curb.position.set(cx, deckY + 0.12, z);
-    curb.castShadow = true;
+    curb.castShadow = false;
     curb.receiveShadow = true;
-    this.visualGroup.add(curb);
+    this.staticBuildGroup.add(curb);
 
-    // Brushed steel top handrail & mid horizontal cables
     const topBar = new THREE.Mesh(
       new THREE.BoxGeometry(span, 0.07, 0.09),
       this.assets.materials.brushedSteel
     );
     topBar.position.set(cx, deckY + railH, z);
-    topBar.castShadow = true;
-    this.visualGroup.add(topBar);
+    topBar.castShadow = false;
+    this.staticBuildGroup.add(topBar);
 
     for (const hFrac of [0.46, 0.72]) {
       const cable = new THREE.Mesh(
@@ -749,10 +829,9 @@ export class CoastalEnvironment {
         this.assets.materials.darkMetal
       );
       cable.position.set(cx, deckY + railH * hFrac, z);
-      this.visualGroup.add(cable);
+      this.staticBuildGroup.add(cable);
     }
 
-    // Stone bollards & metal stanchions every ~3.4m
     const count = Math.max(1, Math.round(span / 3.4));
     for (let i = 0; i <= count; i++) {
       const px = x1 + (i / count) * span;
@@ -762,37 +841,17 @@ export class CoastalEnvironment {
         isMajor ? this.assets.materials.seawallStone : this.assets.materials.darkMetal
       );
       post.position.set(px, deckY + railH * 0.5, z);
-      post.castShadow = true;
-      this.visualGroup.add(post);
+      post.castShadow = false;
+      post.receiveShadow = true;
+      this.staticBuildGroup.add(post);
     }
   }
 
-  private buildOceanWater(): void {
-    const waterGeo = new THREE.PlaneGeometry(4600, 4600);
-    this.water = new Water(waterGeo, {
-      textureWidth: 512,
-      textureHeight: 512,
-      waterNormals: this.assets.waterNormalsTexture,
-      sunDirection: new THREE.Vector3(0.4, 0.35, 0.85).normalize(),
-      sunColor: 0xffd79e,
-      waterColor: 0x0b4c68,
-      distortionScale: 2.8,
-      fog: true,
-    });
-    this.water.rotation.x = -Math.PI * 0.5;
-    // Extend from z = +48 (cleanly tucked under the dry beach) out to z = +4648!
-    this.water.position.set(0, 0.0, 2348.0);
-    this.visualGroup.add(this.water);
-  }
-
-  private buildNeighbourhoodAndTownBuildings(): void {
-    const arch = new ArchitectureBuilder(this.assets, this.visualGroup, this.collisionGroup);
+  private buildNeighbourhoodAndTownBuildings(): THREE.Vector3[] {
+    const arch = new ArchitectureBuilder(this.assets, this.staticBuildGroup, this.collisionGroup);
     const m = this.assets.materials;
 
-    // ---------------------------------------------------------
-    // ZONE 1: RESIDENTIAL NEIGHBOURHOOD (12 Distinct 2-Story Houses)
-    // ---------------------------------------------------------
-    // North of Harborview Lane (z = -99, facing South +Z onto Harborview Lane z = -84)
+    // ZONE 1: RESIDENTIAL NEIGHBOURHOOD (14 Distinct 2-Story Houses)
     arch.buildResidentialHouse({
       x: -68, z: -98.5, width: 10.5, depth: 8.8, wallHeight: 5.8, facingAngle: 0,
       wallMaterial: m.plasterWhite, roofMaterial: m.roofSlate, hasUpperBalcony: true,
@@ -806,12 +865,12 @@ export class CoastalEnvironment {
     arch.buildResidentialHouse({
       x: -11.5, z: -98.5, width: 9.8, depth: 8.6, wallHeight: 5.7, facingAngle: 0,
       wallMaterial: m.plasterSeafoam, roofMaterial: m.roofCharcoal, hasUpperBalcony: true,
-      lotWidth: 14, lotDepth: 19, hasDriveway: false, fenceStyle: 'picket', windowStyleIndex: 2,
+      lotWidth: 14, lotDepth: 19, hasDriveway: false, fenceStyle: 'picket', windowStyleIndex: 0,
     });
     arch.buildResidentialHouse({
       x: 13.5, z: -98.5, width: 10.4, depth: 8.8, wallHeight: 5.9, facingAngle: 0,
       wallMaterial: m.plasterWarm, roofMaterial: m.roofTerracotta, hasUpperBalcony: true,
-      lotWidth: 16, lotDepth: 19, hasDriveway: true, fenceStyle: 'stone', windowStyleIndex: 3,
+      lotWidth: 16, lotDepth: 19, hasDriveway: true, fenceStyle: 'stone', windowStyleIndex: 1,
     });
     arch.buildResidentialHouse({
       x: 33.5, z: -98.0, width: 11.0, depth: 9.0, wallHeight: 5.8, facingAngle: 0,
@@ -824,17 +883,15 @@ export class CoastalEnvironment {
       lotWidth: 19, lotDepth: 19, hasDriveway: true, fenceStyle: 'hedge', windowStyleIndex: 1,
     });
 
-    // Block between Harborview Lane (z = -84) and Cypress Way (z = -52):
-    // Houses at z = -66 facing South (+Z) onto Cypress Way & z = -70 facing North (-Z) onto Harborview
     arch.buildResidentialHouse({
       x: -34, z: -72.5, width: 10.2, depth: 8.2, wallHeight: 5.7, facingAngle: Math.PI,
       wallMaterial: m.plasterSlate, roofMaterial: m.roofCharcoal, hasUpperBalcony: false,
-      lotWidth: 18, lotDepth: 14, hasDriveway: true, fenceStyle: 'picket', windowStyleIndex: 2,
+      lotWidth: 18, lotDepth: 14, hasDriveway: true, fenceStyle: 'picket', windowStyleIndex: 0,
     });
     arch.buildResidentialHouse({
       x: 34, z: -72.5, width: 10.4, depth: 8.2, wallHeight: 5.8, facingAngle: Math.PI,
       wallMaterial: m.plasterSeafoam, roofMaterial: m.roofSlate, hasUpperBalcony: true,
-      lotWidth: 18, lotDepth: 14, hasDriveway: true, fenceStyle: 'stone', windowStyleIndex: 3,
+      lotWidth: 18, lotDepth: 14, hasDriveway: true, fenceStyle: 'stone', windowStyleIndex: 1,
     });
     arch.buildResidentialHouse({
       x: -16, z: -63.5, width: 10.6, depth: 8.4, wallHeight: 5.9, facingAngle: 0,
@@ -849,30 +906,26 @@ export class CoastalEnvironment {
     arch.buildResidentialHouse({
       x: -68, z: -66.0, width: 11.0, depth: 9.0, wallHeight: 6.0, facingAngle: 0,
       wallMaterial: m.plasterTerracotta, roofMaterial: m.roofTerracotta, hasUpperBalcony: true,
-      lotWidth: 18, lotDepth: 18, hasDriveway: true, fenceStyle: 'stone', windowStyleIndex: 2,
+      lotWidth: 18, lotDepth: 18, hasDriveway: true, fenceStyle: 'stone', windowStyleIndex: 0,
     });
     arch.buildResidentialHouse({
       x: 68, z: -66.0, width: 11.0, depth: 9.0, wallHeight: 6.0, facingAngle: 0,
       wallMaterial: m.plasterWhite, roofMaterial: m.roofSlate, hasUpperBalcony: true,
-      lotWidth: 18, lotDepth: 18, hasDriveway: true, fenceStyle: 'picket', windowStyleIndex: 3,
+      lotWidth: 18, lotDepth: 18, hasDriveway: true, fenceStyle: 'picket', windowStyleIndex: 1,
     });
 
-    // South side of Cypress Way (z = -40, still on flat y = 5.40 plateau, facing North onto Cypress Way!)
     arch.buildResidentialHouse({
       x: -29, z: -40.5, width: 10.5, depth: 8.2, wallHeight: 5.8, facingAngle: Math.PI,
       wallMaterial: m.plasterCream, roofMaterial: m.roofTerracotta, hasUpperBalcony: true,
-      lotWidth: 18, lotDepth: 14, hasDriveway: true, fenceStyle: 'hedge', windowStyleIndex: 1,
+      lotWidth: 18, lotDepth: 14, hasDriveway: true, fenceStyle: 'hedge', windowStyleIndex: 0,
     });
     arch.buildResidentialHouse({
       x: 29, z: -40.5, width: 10.5, depth: 8.2, wallHeight: 5.8, facingAngle: Math.PI,
       wallMaterial: m.plasterSeafoam, accentBrick: true, roofMaterial: m.roofCharcoal, hasUpperBalcony: true,
-      lotWidth: 18, lotDepth: 14, hasDriveway: true, fenceStyle: 'picket', windowStyleIndex: 2,
+      lotWidth: 18, lotDepth: 14, hasDriveway: true, fenceStyle: 'picket', windowStyleIndex: 1,
     });
 
-    // ---------------------------------------------------------
     // ZONE 2: TOWN & MAIN STREET (14 Multi-Story Storefronts & Cafes)
-    // ---------------------------------------------------------
-    // North Side of Main Street (z = -28.5, facing South +Z onto Main Street z = -15)
     arch.buildTownBuilding({
       x: -36, z: -28.2, width: 13.5, depth: 10.5, floors: 3, facingAngle: 0,
       wallMaterial: m.plasterWarm, roofMaterial: m.roofTerracotta, roofStyle: 'pitched-tile',
@@ -881,39 +934,38 @@ export class CoastalEnvironment {
     arch.buildTownBuilding({
       x: -17.5, z: -28.0, width: 14.5, depth: 10.8, floors: 3, facingAngle: 0,
       wallMaterial: m.brickWall, roofMaterial: m.roofSlate, roofStyle: 'flat-cornice',
-      awningColor: 0x8d3b32, hasBalconies: true, hasOutdoorPatio: true, windowStyleIndex: 1,
+      awningColor: 0x944034, hasBalconies: true, hasOutdoorPatio: true, windowStyleIndex: 1,
     });
     arch.buildTownBuilding({
       x: 17.5, z: -28.0, width: 14.5, depth: 10.8, floors: 4, facingAngle: 0,
       wallMaterial: m.plasterCream, roofMaterial: m.roofTerracotta, roofStyle: 'pitched-tile',
-      awningColor: 0x2e6b56, hasBalconies: true, hasOutdoorPatio: true, windowStyleIndex: 2,
+      awningColor: 0x2e6b56, hasBalconies: true, hasOutdoorPatio: true, windowStyleIndex: 0,
     });
     arch.buildTownBuilding({
       x: 36, z: -28.2, width: 13.5, depth: 10.5, floors: 3, facingAngle: 0,
       wallMaterial: m.plasterTerracotta, roofMaterial: m.roofCharcoal, roofStyle: 'flat-cornice',
-      awningColor: 0xc27d38, hasBalconies: true, hasOutdoorPatio: false, windowStyleIndex: 3,
+      awningColor: 0xc27d38, hasBalconies: true, hasOutdoorPatio: false, windowStyleIndex: 1,
     });
     arch.buildTownBuilding({
       x: -68, z: -28.2, width: 14.0, depth: 10.5, floors: 2, facingAngle: 0,
       wallMaterial: m.plasterWhite, roofMaterial: m.roofTerracotta, roofStyle: 'pitched-tile',
-      awningColor: 0x356482, hasBalconies: false, windowStyleIndex: 0,
+      awningColor: 0x2b5c78, hasBalconies: false, windowStyleIndex: 0,
     });
     arch.buildTownBuilding({
       x: 68, z: -28.2, width: 14.0, depth: 10.5, floors: 2, facingAngle: 0,
       wallMaterial: m.plasterSeafoam, roofMaterial: m.roofSlate, roofStyle: 'pitched-tile',
-      awningColor: 0x8b4639, hasBalconies: true, windowStyleIndex: 1,
+      awningColor: 0x944034, hasBalconies: true, windowStyleIndex: 1,
     });
 
-    // South Side of Main Street (z = -1.8, facing North -Z onto Main Street z = -15)
     arch.buildTownBuilding({
       x: -36, z: -1.8, width: 13.5, depth: 10.2, floors: 3, facingAngle: Math.PI,
       wallMaterial: m.plasterWhite, roofMaterial: m.roofSlate, roofStyle: 'flat-cornice',
-      awningColor: 0x335d7a, hasBalconies: true, windowStyleIndex: 2,
+      awningColor: 0x2b5c78, hasBalconies: true, windowStyleIndex: 0,
     });
     arch.buildTownBuilding({
       x: -18.5, z: -1.8, width: 13.0, depth: 10.2, floors: 3, facingAngle: Math.PI,
       wallMaterial: m.plasterTerracotta, roofMaterial: m.roofTerracotta, roofStyle: 'pitched-tile',
-      awningColor: 0x2f6853, hasBalconies: true, hasOutdoorPatio: true, windowStyleIndex: 3,
+      awningColor: 0x2e6b56, hasBalconies: true, hasOutdoorPatio: true, windowStyleIndex: 1,
     });
     arch.buildTownBuilding({
       x: 18.5, z: -1.8, width: 13.0, depth: 10.2, floors: 3, facingAngle: Math.PI,
@@ -923,26 +975,23 @@ export class CoastalEnvironment {
     arch.buildTownBuilding({
       x: 36, z: -1.8, width: 13.5, depth: 10.2, floors: 3, facingAngle: Math.PI,
       wallMaterial: m.plasterSlate, roofMaterial: m.roofCharcoal, roofStyle: 'flat-cornice',
-      awningColor: 0x2c5a75, hasBalconies: true, windowStyleIndex: 1,
+      awningColor: 0x2b5c78, hasBalconies: true, windowStyleIndex: 1,
     });
 
-    // Lower Coastal Avenue Waterfront Boutiques & Cafés (z = +12.5, hugging Coastal Ave sidewalks!)
-    // Flanking the player's opening vista down to the Promenade & Sea!
     arch.buildTownBuilding({
-      x: -13.6, z: 12.5, width: 12.0, depth: 10.6, floors: 3, facingAngle: Math.PI * 0.5, // Faces +X onto Coastal Avenue!
+      x: -13.6, z: 12.5, width: 12.0, depth: 10.6, floors: 3, facingAngle: Math.PI * 0.5,
       wallMaterial: m.plasterCream, roofMaterial: m.roofTerracotta, roofStyle: 'pitched-tile',
-      awningColor: 0x265c78, hasBalconies: true, hasOutdoorPatio: true, windowStyleIndex: 2,
+      awningColor: 0x2b5c78, hasBalconies: true, hasOutdoorPatio: true, windowStyleIndex: 0,
     });
     arch.buildTownBuilding({
-      x: 13.6, z: 12.5, width: 12.0, depth: 10.6, floors: 3, facingAngle: -Math.PI * 0.5, // Faces -X onto Coastal Avenue!
+      x: 13.6, z: 12.5, width: 12.0, depth: 10.6, floors: 3, facingAngle: -Math.PI * 0.5,
       wallMaterial: m.plasterWhite, roofMaterial: m.roofTerracotta, roofStyle: 'pitched-tile',
-      awningColor: 0xa14939, hasBalconies: true, hasOutdoorPatio: true, windowStyleIndex: 3,
+      awningColor: 0x944034, hasBalconies: true, hasOutdoorPatio: true, windowStyleIndex: 1,
     });
-    // Oceanfront Cafes facing South (+Z) directly onto the Waterfront Promenade!
     arch.buildTownBuilding({
       x: -36, z: 15.2, width: 14.0, depth: 10.0, floors: 2, facingAngle: 0,
       wallMaterial: m.plasterSeafoam, roofMaterial: m.roofTerracotta, roofStyle: 'pitched-tile',
-      awningColor: 0x2d6958, hasBalconies: true, hasOutdoorPatio: true, windowStyleIndex: 0,
+      awningColor: 0x2e6b56, hasBalconies: true, hasOutdoorPatio: true, windowStyleIndex: 0,
     });
     arch.buildTownBuilding({
       x: 36, z: 15.2, width: 14.0, depth: 10.0, floors: 2, facingAngle: 0,
@@ -950,97 +999,140 @@ export class CoastalEnvironment {
       awningColor: 0x2b5c78, hasBalconies: true, hasOutdoorPatio: true, windowStyleIndex: 1,
     });
 
-    // Populate patio tabletops with procedural fallbacks immediately, then upgrade with real Khronos/Three.js GLB props!
-    this.populateCafePatioProps(arch.patioTableTops);
-  }
-
-  private populateCafePatioProps(tableTops: THREE.Vector3[]): void {
-    const placeholders: THREE.Object3D[] = [];
-    for (let i = 0; i < tableTops.length; i++) {
-      const pt = tableTops[i];
-      const holder = new THREE.Group();
-      holder.position.copy(pt);
-      // Clean procedural fallback ceramic cup/vase
-      const vase = new THREE.Mesh(
-        new THREE.CylinderGeometry(0.06, 0.05, 0.14, 10),
-        this.assets.materials.trimWhite
-      );
-      vase.position.y = 0.07;
-      holder.add(vase);
-      this.visualGroup.add(holder);
-      placeholders.push(holder);
+    // Add batched ceramic patio vases/cups directly into staticBuildGroup (zero extra draw calls!)
+    const cupGeo = new THREE.CylinderGeometry(0.06, 0.05, 0.14, 8);
+    for (const pt of arch.patioTableTops) {
+      const cup = new THREE.Mesh(cupGeo, this.assets.materials.trimWhite);
+      cup.position.set(pt.x, pt.y + 0.07, pt.z);
+      cup.castShadow = false;
+      this.staticBuildGroup.add(cup);
     }
 
-    // Upgrade even-indexed tables with Khronos GlassVaseFlowers.glb & odd-indexed with Three.js coffeeMug.glb
-    this.assets.loadGLTF('./assets/models/cafe_flowers.glb').then((gltf) => {
-      if (!gltf) return;
-      const box = new THREE.Box3().setFromObject(gltf.scene);
-      const size = new THREE.Vector3();
-      box.getSize(size);
-      const targetH = 0.28;
-      const scale = size.y > 0.001 ? targetH / size.y : 1.0;
+    return arch.patioTableTops;
+  }
 
-      for (let i = 0; i < placeholders.length; i += 2) {
-        const holder = placeholders[i];
-        holder.clear();
-        const clone = gltf.scene.clone(true);
-        clone.scale.setScalar(scale);
-        const cloneBox = new THREE.Box3().setFromObject(clone);
-        clone.position.y = -cloneBox.min.y;
-        holder.add(clone);
-      }
-    });
+  private populateHeroCafeProps(tableTops: THREE.Vector3[]): void {
+    // Place 2 lightweight verified GLB coffee mugs on the front Coastal Avenue café entrance tables
+    const heroTables = tableTops.filter((p) => Math.abs(p.x) < 12 && p.z > 6 && p.z < 20).slice(0, 2);
+    if (heroTables.length === 0) return;
 
     this.assets.loadGLTF('./assets/models/coffee_mug.glb').then((gltf) => {
       if (!gltf) return;
       const box = new THREE.Box3().setFromObject(gltf.scene);
       const size = new THREE.Vector3();
       box.getSize(size);
-      const targetH = 0.13;
-      const scale = size.y > 0.001 ? targetH / size.y : 1.0;
+      const scale = size.y > 0.001 ? 0.13 / size.y : 1.0;
 
-      for (let i = 1; i < placeholders.length; i += 2) {
-        const holder = placeholders[i];
-        holder.clear();
+      for (const pt of heroTables) {
         const clone = gltf.scene.clone(true);
         clone.scale.setScalar(scale);
         const cloneBox = new THREE.Box3().setFromObject(clone);
-        clone.position.y = -cloneBox.min.y;
-        holder.add(clone);
+        clone.position.set(pt.x + 0.18, pt.y - cloneBox.min.y, pt.z - 0.12);
+        clone.traverse((o) => {
+          if ((o as THREE.Mesh).isMesh) {
+            o.castShadow = false;
+            o.receiveShadow = false;
+          }
+          o.matrixAutoUpdate = false;
+          o.updateMatrix();
+        });
+        this.visualGroup.add(clone);
       }
     });
   }
 
-  private buildTreesBenchesAndStreetlamps(): void {
-    // 1. Classic Dark-Bronze Streetlamps along Coastal Ave, Main St, Residential Lanes, Promenade & Pier
+  private buildInstancedStreetlamps(): void {
     const lampCoords: [number, number][] = [
-      // Coastal Avenue (flanking sidewalks down to the sea)
       [-6.2, -74], [6.2, -74],
       [-6.2, -38], [6.2, -38],
       [-6.4, -22], [6.4, -22],
       [-6.4, -6], [6.4, -6],
       [-6.4, 8], [6.4, 8],
       [-6.4, 21], [6.4, 21],
-      // Main Street
       [-62, -21.6], [-42, -21.6], [-25, -21.6], [25, -21.6], [42, -21.6], [62, -21.6],
       [-62, -8.4], [-42, -8.4], [-25, -8.4], [25, -8.4], [42, -8.4], [62, -8.4],
-      // Residential Lanes
       [-38, -46.8], [38, -46.8], [-38, -78.8], [38, -78.8],
-      // Waterfront Promenade overlooking the Ocean
       [-72, 38.6], [-52, 38.6], [-28, 38.6], [-11, 38.6], [11, 38.6], [32, 38.6], [52, 38.6], [72, 38.6],
-      // Pier Lookout Lamps
       [PIER_SPEC.centerX - 2.9, 55.0],
       [PIER_SPEC.centerX + 2.9, 55.0],
       [PIER_SPEC.centerX - 2.9, 70.5],
       [PIER_SPEC.centerX + 2.9, 70.5],
     ];
 
+    const poleH = 3.85;
+    const lanternY = 0.55 + poleH + 0.22;
+
+    // 1. Merged dark-metal lamp post template (base + pole + cap) -> 1 InstancedMesh!
+    const baseG = new THREE.CylinderGeometry(0.16, 0.22, 0.55, 8);
+    baseG.translate(0, 0.275, 0);
+    const poleG = new THREE.CylinderGeometry(0.055, 0.09, poleH, 8);
+    poleG.translate(0, 0.55 + poleH * 0.5, 0);
+    const capG = new THREE.ConeGeometry(0.26, 0.2, 8);
+    capG.translate(0, lanternY + 0.26, 0);
+    const bodyGeo = mergeGeometries(
+      [normalizeForMerge(baseG), normalizeForMerge(poleG), normalizeForMerge(capG)],
+      false
+    )!;
+    baseG.dispose();
+    poleG.dispose();
+    capG.dispose();
+
+    // 2. Emissive lantern bulb template -> 1 InstancedMesh!
+    const bulbGeo = new THREE.CylinderGeometry(0.19, 0.14, 0.38, 8);
+    bulbGeo.translate(0, lanternY, 0);
+
+    // 3. Crossed-quad additive halo template (visible from 360° in 1 InstancedMesh!)
+    const h1 = new THREE.PlaneGeometry(2.6, 2.6);
+    h1.translate(0, lanternY, 0);
+    const h2 = new THREE.PlaneGeometry(2.6, 2.6);
+    h2.rotateY(Math.PI * 0.5);
+    h2.translate(0, lanternY, 0);
+    const haloGeo = mergeGeometries([normalizeForMerge(h1), normalizeForMerge(h2)], false)!;
+    h1.dispose();
+    h2.dispose();
+
+    // 4. Ground warm light pool template -> 1 InstancedMesh!
+    const poolGeo = new THREE.PlaneGeometry(7.2, 7.2);
+    poolGeo.rotateX(-Math.PI * 0.5);
+    poolGeo.translate(0, 0.04, 0);
+
+    const matrices: THREE.Matrix4[] = [];
     for (const [lx, lz] of lampCoords) {
       const ly = lz > SEAWALL_Z ? PIER_SPEC.deckY : getTownProfileY(lz) + 0.14;
-      this.addStreetlamp(lx, ly, lz);
+      const m = new THREE.Matrix4().makeTranslation(lx, ly, lz);
+      matrices.push(m);
+      this.lampPositions.push(new THREE.Vector3(lx, ly + lanternY, lz));
+      this.addBoxCollider(lx, ly + 1.8, lz, 0.36, 3.6, 0.36);
     }
 
-    // 2. Coastal Wood & Cast-Iron Benches (Promenade ocean-view benches + Main Street sidewalk benches + Pier end bench)
+    this.visualGroup.add(
+      createStaticInstancedMesh(bodyGeo, this.assets.materials.darkMetal, matrices, true, true)
+    );
+    this.visualGroup.add(
+      createStaticInstancedMesh(bulbGeo, this.assets.lampBulbMaterial, matrices, false, false)
+    );
+    this.lampHalosInst = createStaticInstancedMesh(
+      haloGeo,
+      this.assets.lampHaloMaterial,
+      matrices,
+      false,
+      false
+    );
+    this.lampHalosInst.visible = false;
+    this.visualGroup.add(this.lampHalosInst);
+
+    this.lampPoolsInst = createStaticInstancedMesh(
+      poolGeo,
+      this.assets.lampPoolMaterial,
+      matrices,
+      false,
+      false
+    );
+    this.lampPoolsInst.visible = false;
+    this.visualGroup.add(this.lampPoolsInst);
+  }
+
+  private buildInstancedBenches(): void {
     const benchSpecs: [number, number, number, boolean][] = [
       [-60, 38.2, 0, false],
       [-20, 38.2, 0, false],
@@ -1053,14 +1145,53 @@ export class CoastalEnvironment {
       [6.8, 2.0, -Math.PI * 0.5, false],
       [PIER_SPEC.centerX, PIER_SPEC.zEnd - 1.5, 0, true],
     ];
+
+    const seatG = new THREE.BoxGeometry(1.85, 0.07, 0.52);
+    seatG.translate(0, 0.44, 0);
+    const backG = new THREE.BoxGeometry(1.85, 0.44, 0.06);
+    backG.rotateX(-0.14);
+    backG.translate(0, 0.72, -0.23);
+    const woodGeo = mergeGeometries([normalizeForMerge(seatG), normalizeForMerge(backG)], false)!;
+    seatG.dispose();
+    backG.dispose();
+
+    const legL = new THREE.BoxGeometry(0.08, 0.44, 0.48);
+    legL.translate(-0.78, 0.22, 0);
+    const legR = new THREE.BoxGeometry(0.08, 0.44, 0.48);
+    legR.translate(0.78, 0.22, 0);
+    const metalGeo = mergeGeometries([normalizeForMerge(legL), normalizeForMerge(legR)], false)!;
+    legL.dispose();
+    legR.dispose();
+
+    const matrices: THREE.Matrix4[] = [];
+    const rotMat = new THREE.Matrix4();
+    const posMat = new THREE.Matrix4();
+
     for (const [bx, bz, rotY, onPier] of benchSpecs) {
-      const by = onPier ? PIER_SPEC.deckY + 0.08 : getTownProfileY(bz) + (bz > PROMENADE_START_Z ? 0.09 : 0.15);
-      this.addCoastalBench(bx, by, bz, rotY);
+      const by = onPier
+        ? PIER_SPEC.deckY + 0.08
+        : getTownProfileY(bz) + (bz > PROMENADE_START_Z ? 0.09 : 0.15);
+      posMat.makeTranslation(bx, by, bz);
+      rotMat.makeRotationY(rotY);
+      matrices.push(new THREE.Matrix4().multiplyMatrices(posMat, rotMat));
+
+      const col = new THREE.Mesh(this.unitBox, this.colliderMat);
+      col.scale.set(1.9, 0.9, 0.62);
+      col.position.set(bx, by + 0.45, bz);
+      col.rotation.y = rotY;
+      this.collisionGroup.add(col);
     }
 
-    // 3. Swaying Coastal Pine, Mediterranean Cypress & Olive/Oak Trees
+    this.visualGroup.add(
+      createStaticInstancedMesh(woodGeo, this.assets.materials.darkWood, matrices, false, true)
+    );
+    this.visualGroup.add(
+      createStaticInstancedMesh(metalGeo, this.assets.materials.darkMetal, matrices, false, true)
+    );
+  }
+
+  private buildInstancedTrees(): void {
     const treePlacements: [number, number, 'pine' | 'cypress' | 'olive', number, boolean][] = [
-      // Neighbourhood yards & street lawns
       [-43, -93, 'pine', 1.15, false],
       [-20, -92, 'olive', 0.95, false],
       [23, -93, 'pine', 1.1, false],
@@ -1077,21 +1208,18 @@ export class CoastalEnvironment {
       [44, -40, 'pine', 1.08, false],
       [-14, -40, 'cypress', 1.05, false],
       [14, -40, 'cypress', 1.05, false],
-      // Town sidewalk stone planter trees
       [-27, -21.4, 'olive', 0.85, true],
       [-9.5, -21.4, 'olive', 0.82, true],
       [9.5, -21.4, 'olive', 0.82, true],
       [27, -21.4, 'olive', 0.85, true],
       [-6.8, -1.5, 'olive', 0.82, true],
       [6.8, -1.5, 'olive', 0.82, true],
-      // Promenade Parkland / Green Belt behind Boardwalk
       [-58, 26.5, 'pine', 1.18, true],
       [-23, 26.5, 'olive', 0.92, true],
       [25, 26.5, 'olive', 0.92, true],
       [58, 26.5, 'pine', 1.18, true],
       [-78, 28.0, 'pine', 1.25, false],
       [78, 28.0, 'pine', 1.25, false],
-      // Coastal Headland & Upland Background Grove
       [-88, -20, 'pine', 1.3, false],
       [-92, 8, 'pine', 1.35, false],
       [-90, 32, 'cypress', 1.2, false],
@@ -1104,257 +1232,152 @@ export class CoastalEnvironment {
       [55, -106, 'cypress', 1.3, false],
     ];
 
+    // Build merged canopy templates per tree species (castShadow = false, GPU wind sway!)
+    const pineParts: THREE.BufferGeometry[] = [];
+    const domeMain = new THREE.DodecahedronGeometry(2.15, 1);
+    domeMain.scale(1.25, 0.56, 1.2);
+    domeMain.translate(0, 4.35, 0);
+    pineParts.push(normalizeForMerge(domeMain));
+    domeMain.dispose();
+    for (const [ox, oy, oz, r] of [
+      [-1.0, 4.12, 0.6, 1.35],
+      [1.05, 4.18, -0.5, 1.4],
+      [0.1, 4.75, 0.1, 1.45],
+    ]) {
+      const sub = new THREE.DodecahedronGeometry(r, 1);
+      sub.scale(1.15, 0.55, 1.15);
+      sub.translate(ox, oy, oz);
+      pineParts.push(normalizeForMerge(sub));
+      sub.dispose();
+    }
+    const pineCanopyGeo = mergeGeometries(pineParts, false)!;
+    pineParts.forEach((g) => g.dispose());
+
+    const c1 = new THREE.ConeGeometry(0.95, 4.4, 8);
+    c1.translate(0, 3.6, 0);
+    const c2 = new THREE.ConeGeometry(0.72, 3.2, 8);
+    c2.translate(0, 4.8, 0);
+    const cypressCanopyGeo = mergeGeometries([normalizeForMerge(c1), normalizeForMerge(c2)], false)!;
+    c1.dispose();
+    c2.dispose();
+
+    const oliveParts: THREE.BufferGeometry[] = [];
+    for (const [ox, oy, oz, r] of [
+      [0, 3.0, 0, 1.55],
+      [-0.85, 2.75, 0.45, 1.15],
+      [0.85, 2.8, -0.4, 1.2],
+      [0.2, 2.7, 0.85, 1.1],
+    ]) {
+      const puff = new THREE.DodecahedronGeometry(r, 1);
+      puff.scale(1.08, 0.78, 1.08);
+      puff.translate(ox, oy, oz);
+      oliveParts.push(normalizeForMerge(puff));
+      puff.dispose();
+    }
+    const oliveCanopyGeo = mergeGeometries(oliveParts, false)!;
+    oliveParts.forEach((g) => g.dispose());
+
+    // Reusable unit trunk & stone planter geometries
+    const trunkUnitGeo = new THREE.CylinderGeometry(0.15, 0.24, 1.0, 7);
+    trunkUnitGeo.translate(0, 0.5, 0);
+    const planterGeo = new THREE.BoxGeometry(1.35, 0.36, 1.35);
+    planterGeo.translate(0, 0.18, 0);
+
+    const pineMatrices: THREE.Matrix4[] = [];
+    const cypressMatrices: THREE.Matrix4[] = [];
+    const oliveMatrices: THREE.Matrix4[] = [];
+    const trunkMatrices: THREE.Matrix4[] = [];
+    const planterMatrices: THREE.Matrix4[] = [];
+
+    const posV = new THREE.Vector3();
+    const quatV = new THREE.Quaternion();
+    const scaleV = new THREE.Vector3();
+
     treePlacements.forEach(([tx, tz, kind, scale, inPlanter], idx) => {
       const ty = getTerrainHeight(tx, tz) + (inPlanter ? 0.14 : 0.0);
-      this.addCoastalTree(tx, ty, tz, kind, scale, inPlanter, idx * 1.37);
-    });
-  }
+      posV.set(tx, ty, tz);
+      quatV.setFromAxisAngle(new THREE.Vector3(0, 1, 0), idx * 1.13);
+      scaleV.setScalar(scale);
+      const treeMat = new THREE.Matrix4().compose(posV, quatV, scaleV);
 
-  private addStreetlamp(x: number, y: number, z: number): void {
-    const group = new THREE.Group();
-    group.position.set(x, y, z);
+      if (kind === 'pine') pineMatrices.push(treeMat);
+      else if (kind === 'cypress') cypressMatrices.push(treeMat);
+      else oliveMatrices.push(treeMat);
 
-    // Cast-iron base plinth + tapered post + curved finial lantern head
-    const base = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.16, 0.22, 0.55, 10),
-      this.assets.materials.darkMetal
-    );
-    base.position.y = 0.275;
-    base.castShadow = true;
-    group.add(base);
+      const trunkH = kind === 'pine' ? 3.6 : kind === 'cypress' ? 1.9 : 2.3;
+      const trunkS = new THREE.Vector3(scale, trunkH * scale, scale);
+      trunkMatrices.push(new THREE.Matrix4().compose(posV, quatV, trunkS));
 
-    const poleH = 3.85;
-    const pole = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.055, 0.09, poleH, 10),
-      this.assets.materials.darkMetal
-    );
-    pole.position.y = 0.55 + poleH * 0.5;
-    pole.castShadow = true;
-    group.add(pole);
-
-    const lanternY = 0.55 + poleH + 0.22;
-    const bulb = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.19, 0.14, 0.38, 8),
-      this.assets.lampBulbMaterial
-    );
-    bulb.position.y = lanternY;
-    group.add(bulb);
-
-    const cap = new THREE.Mesh(
-      new THREE.ConeGeometry(0.26, 0.2, 8),
-      this.assets.materials.darkMetal
-    );
-    cap.position.y = lanternY + 0.26;
-    group.add(cap);
-
-    // Warm volumetric night halo sprite
-    const halo = new THREE.Sprite(this.assets.lampHaloMaterial);
-    halo.position.set(0, lanternY, 0);
-    halo.scale.set(2.6, 2.6, 1.0);
-    group.add(halo);
-
-    // Soft warm light pool projected on the ground below lamp
-    const pool = new THREE.Mesh(
-      new THREE.PlaneGeometry(7.2, 7.2),
-      this.assets.lampPoolMaterial
-    );
-    pool.rotation.x = -Math.PI * 0.5;
-    pool.position.set(0, 0.03, 0);
-    group.add(pool);
-
-    this.visualGroup.add(group);
-    this.addBoxCollider(x, y + 1.8, z, 0.36, 3.6, 0.36);
-
-    this.streetlamps.push({
-      bulbWorldPos: new THREE.Vector3(x, y + lanternY, z),
-      halo,
-      pool,
-    });
-  }
-
-  private addCoastalBench(x: number, y: number, z: number, rotY: number): void {
-    const g = new THREE.Group();
-    g.position.set(x, y, z);
-    g.rotation.y = rotY;
-
-    const seat = new THREE.Mesh(
-      new THREE.BoxGeometry(1.85, 0.07, 0.52),
-      this.assets.materials.darkWood
-    );
-    seat.position.set(0, 0.44, 0);
-    seat.castShadow = true;
-    seat.receiveShadow = true;
-    g.add(seat);
-
-    // Backrest positioned on North (-Z) side when rotY=0 so sitter faces +Z toward the Ocean!
-    const back = new THREE.Mesh(
-      new THREE.BoxGeometry(1.85, 0.44, 0.06),
-      this.assets.materials.darkWood
-    );
-    back.position.set(0, 0.72, -0.23);
-    back.rotation.x = -0.14;
-    back.castShadow = true;
-    g.add(back);
-
-    for (const side of [-0.78, 0.78]) {
-      const leg = new THREE.Mesh(
-        new THREE.BoxGeometry(0.08, 0.44, 0.48),
-        this.assets.materials.darkMetal
-      );
-      leg.position.set(side, 0.22, 0);
-      leg.castShadow = true;
-      g.add(leg);
-    }
-
-    this.visualGroup.add(g);
-
-    const col = new THREE.Mesh(this.unitBox, this.colliderMat);
-    col.scale.set(1.9, 0.9, 0.62);
-    col.position.set(x, y + 0.45, z);
-    col.rotation.y = rotY;
-    this.collisionGroup.add(col);
-  }
-
-  private addCoastalTree(
-    x: number,
-    y: number,
-    z: number,
-    kind: 'pine' | 'cypress' | 'olive',
-    scale: number,
-    inPlanter: boolean,
-    phase: number
-  ): void {
-    const g = new THREE.Group();
-    g.position.set(x, y, z);
-    g.scale.setScalar(scale);
-
-    if (inPlanter) {
-      const planter = new THREE.Mesh(
-        new THREE.BoxGeometry(1.35, 0.36, 1.35),
-        this.assets.materials.seawallStone
-      );
-      planter.position.y = 0.18;
-      planter.castShadow = true;
-      planter.receiveShadow = true;
-      g.add(planter);
-    }
-
-    const crownGroup = new THREE.Group();
-
-    if (kind === 'cypress') {
-      const trunk = new THREE.Mesh(
-        new THREE.CylinderGeometry(0.12, 0.19, 1.9, 8),
-        this.assets.materials.treeBark
-      );
-      trunk.position.y = 0.95;
-      trunk.castShadow = true;
-      g.add(trunk);
-
-      crownGroup.position.y = 1.6;
-      const c1 = new THREE.Mesh(
-        new THREE.ConeGeometry(0.95, 4.4, 9),
-        this.assets.materials.foliageCypress
-      );
-      c1.position.y = 2.0;
-      c1.castShadow = true;
-      c1.receiveShadow = true;
-      crownGroup.add(c1);
-
-      const c2 = new THREE.Mesh(
-        new THREE.ConeGeometry(0.72, 3.2, 9),
-        this.assets.materials.foliageCypress
-      );
-      c2.position.y = 3.2;
-      c2.castShadow = true;
-      crownGroup.add(c2);
-    } else if (kind === 'pine') {
-      // Mediterranean umbrella stone pine with tall trunk & broad layered canopy
-      const trunk = new THREE.Mesh(
-        new THREE.CylinderGeometry(0.16, 0.26, 3.6, 8),
-        this.assets.materials.treeBark
-      );
-      trunk.position.y = 1.8;
-      trunk.castShadow = true;
-      g.add(trunk);
-
-      crownGroup.position.y = 3.4;
-      const domeMain = new THREE.Mesh(
-        new THREE.DodecahedronGeometry(2.15, 1),
-        this.assets.materials.foliagePine
-      );
-      domeMain.scale.set(1.25, 0.56, 1.2);
-      domeMain.position.y = 0.95;
-      domeMain.castShadow = true;
-      domeMain.receiveShadow = true;
-      crownGroup.add(domeMain);
-
-      for (const [ox, oy, oz, r] of [
-        [-1.0, 0.72, 0.6, 1.35],
-        [1.05, 0.78, -0.5, 1.4],
-        [0.1, 1.35, 0.1, 1.45],
-      ]) {
-        const sub = new THREE.Mesh(
-          new THREE.DodecahedronGeometry(r, 1),
-          this.assets.materials.foliagePine
+      if (inPlanter) {
+        planterMatrices.push(
+          new THREE.Matrix4().compose(posV, new THREE.Quaternion(), new THREE.Vector3(scale, scale, scale))
         );
-        sub.scale.set(1.15, 0.55, 1.15);
-        sub.position.set(ox, oy, oz);
-        sub.castShadow = true;
-        crownGroup.add(sub);
       }
-    } else {
-      // Coastal olive / holm oak
-      const trunk = new THREE.Mesh(
-        new THREE.CylinderGeometry(0.14, 0.22, 2.3, 8),
-        this.assets.materials.treeBark
-      );
-      trunk.position.y = 1.15;
-      trunk.castShadow = true;
-      g.add(trunk);
 
-      crownGroup.position.y = 2.1;
-      for (const [ox, oy, oz, r] of [
-        [0, 0.9, 0, 1.55],
-        [-0.85, 0.65, 0.45, 1.15],
-        [0.85, 0.7, -0.4, 1.2],
-        [0.2, 0.6, 0.85, 1.1],
-      ]) {
-        const puff = new THREE.Mesh(
-          new THREE.DodecahedronGeometry(r, 1),
-          this.assets.materials.foliageOlive
-        );
-        puff.scale.set(1.08, 0.78, 1.08);
-        puff.position.set(ox, oy, oz);
-        puff.castShadow = true;
-        puff.receiveShadow = true;
-        crownGroup.add(puff);
-      }
-    }
-
-    g.add(crownGroup);
-    this.visualGroup.add(g);
-
-    this.swayingTrees.push({
-      crown: crownGroup,
-      phase,
-      ampScale: kind === 'cypress' ? 1.2 : 0.85,
+      const colW = inPlanter ? 1.35 * scale : 0.55 * scale;
+      this.addBoxCollider(tx, ty + 1.4, tz, colW, 2.8, colW);
     });
 
-    // Trunk / planter collision
-    const colW = inPlanter ? 1.35 * scale : 0.55 * scale;
-    this.addBoxCollider(x, y + 1.4, z, colW, 2.8, colW);
+    // Strictly castShadow = false on foliage to keep mobile shadow pass fast!
+    this.visualGroup.add(
+      createStaticInstancedMesh(pineCanopyGeo, this.assets.materials.foliagePine, pineMatrices, false, true)
+    );
+    this.visualGroup.add(
+      createStaticInstancedMesh(cypressCanopyGeo, this.assets.materials.foliageCypress, cypressMatrices, false, true)
+    );
+    this.visualGroup.add(
+      createStaticInstancedMesh(oliveCanopyGeo, this.assets.materials.foliageOlive, oliveMatrices, false, true)
+    );
+    this.visualGroup.add(
+      createStaticInstancedMesh(trunkUnitGeo, this.assets.materials.treeBark, trunkMatrices, true, true)
+    );
+    if (planterMatrices.length > 0) {
+      this.visualGroup.add(
+        createStaticInstancedMesh(planterGeo, this.assets.materials.seawallStone, planterMatrices, false, true)
+      );
+    }
+  }
+
+  private buildInstancedCoastalRocks(): void {
+    const rockGeo = new THREE.DodecahedronGeometry(1, 1);
+    const rockPlacements: [number, number, number, number, number][] = [
+      [-92, 46, 3.8, 2.2, 3.4],
+      [-86, 53, 2.6, 1.5, 2.4],
+      [-95, 58, 4.5, 2.8, 4.1],
+      [-80, 59, 1.9, 1.1, 1.8],
+      [92, 46, 3.9, 2.4, 3.5],
+      [87, 54, 2.8, 1.6, 2.5],
+      [96, 59, 4.8, 3.0, 4.2],
+      [81, 60, 2.1, 1.2, 1.9],
+    ];
+
+    const matrices: THREE.Matrix4[] = [];
+    const eul = new THREE.Euler();
+    const quat = new THREE.Quaternion();
+    for (const [rx, rz, sx, sy, sz] of rockPlacements) {
+      const ry = getTerrainHeight(rx, rz);
+      eul.set(rx * 0.1, rz * 0.2, 0.15);
+      quat.setFromEuler(eul);
+      matrices.push(
+        new THREE.Matrix4().compose(
+          new THREE.Vector3(rx, ry + sy * 0.35, rz),
+          quat,
+          new THREE.Vector3(sx, sy, sz)
+        )
+      );
+      this.addBoxCollider(rx, ry + sy * 0.4, rz, sx * 1.5, sy * 1.5, sz * 1.5);
+    }
+
+    this.visualGroup.add(
+      createStaticInstancedMesh(rockGeo, this.assets.materials.cliffRock, matrices, false, true)
+    );
   }
 
   private buildWorldBoundaryColliders(): void {
-    // 1. Shoreline Water Depth Barrier at z = WATERLINE_Z - 0.6 (y ≈ +0.06m ankle-shallow surf)
-    // Guarantees the player can walk right down to the foaming shoreline without EVER walking underwater!
-    // Split around the Wooden Pier (which passes cleanly overhead at y = 2.60m, while beneath the pier we still block deep water!)
     this.addBoxCollider(0, 0.55, WATERLINE_Z - 0.4, 210, 2.1, 0.6);
-
-    // 2. Outer North, West, and East World Perimeter Walls (tucked naturally along headland ridges & upland park border)
-    this.addBoxCollider(0, 8.0, -107.0, 216, 12.0, 1.5); // North upland boundary
-    this.addBoxCollider(-96.0, 8.0, -24.0, 2.0, 14.0, 174.0); // West cliff boundary
-    this.addBoxCollider(96.0, 8.0, -24.0, 2.0, 14.0, 174.0); // East cliff boundary
+    this.addBoxCollider(0, 8.0, -107.0, 216, 12.0, 1.5);
+    this.addBoxCollider(-96.0, 8.0, -24.0, 2.0, 14.0, 174.0);
+    this.addBoxCollider(96.0, 8.0, -24.0, 2.0, 14.0, 174.0);
   }
 
   private addBoxCollider(
