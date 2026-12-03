@@ -59,6 +59,27 @@
       </svg>
     </button>
 
+    <!-- Contextual Sit / Stand Pill (Hidden unless within 2.2m of a bench/seat or seated) -->
+    <button
+      id="btn-sit-action"
+      class="sit-action-btn"
+      type="button"
+      hidden
+      aria-label="Sit and Rest"
+    >
+      <svg class="sit-action-icon" viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
+        <path
+          d="M5 13h14M6 13V8a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v5M7 13v5M17 13v5M4 11h16"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="1.8"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+        />
+      </svg>
+      <span id="sit-action-label">Sit &amp; Rest</span>
+    </button>
+
     <!-- Sleek Glassmorphic Settings Modal (Hidden until Gear Icon Tapped) -->
     <div id="settings-backdrop" class="modal-backdrop" hidden>
       <section
@@ -227,13 +248,34 @@
             </div>
 
             <div class="setting-row audio-row">
-              <label for="toggle-audio" class="setting-label">Ambient Sound</label>
+              <label for="toggle-music" class="setting-label">Background Music</label>
+              <input id="toggle-music" class="ios-switch" type="checkbox" checked />
+            </div>
+
+            <div class="slider-block">
+              <div class="setting-row-header">
+                <label for="slider-music-volume" class="setting-sublabel">Music Volume</label>
+                <span id="label-music-volume-value" class="setting-meta">55%</span>
+              </div>
+              <input
+                id="slider-music-volume"
+                class="range-slider"
+                type="range"
+                min="0"
+                max="100"
+                step="5"
+                value="55"
+              />
+            </div>
+
+            <div class="setting-row audio-row">
+              <label for="toggle-audio" class="setting-label">Ambient &amp; SFX</label>
               <input id="toggle-audio" class="ios-switch" type="checkbox" checked />
             </div>
 
             <div class="slider-block">
               <div class="setting-row-header">
-                <label for="slider-volume" class="setting-sublabel">Volume</label>
+                <label for="slider-volume" class="setting-sublabel">Ambient / SFX Volume</label>
                 <span id="label-volume-value" class="setting-meta">85%</span>
               </div>
               <input

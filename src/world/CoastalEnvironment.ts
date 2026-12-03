@@ -2,10 +2,11 @@ import * as THREE from 'three';
 import { Water } from 'three/addons/objects/Water.js';
 import { Octree } from 'three/addons/math/Octree.js';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
-import type { QualityPreset } from '../types';
+import type { InteractiveSeat, QualityPreset } from '../types';
 import { AssetManager } from '../assets/AssetManager';
 import { ArchitectureBuilder } from './ArchitectureBuilder';
 import { LightweightCoastalOcean } from './LightweightCoastalOcean';
+import { TrafficSignalSystem } from './TrafficSignalSystem';
 import {
   createStaticInstancedMesh,
   mergeStaticHierarchy,
@@ -31,6 +32,9 @@ export class CoastalEnvironment {
   public readonly visualGroup = new THREE.Group();
   public readonly collisionGroup = new THREE.Group();
   public readonly worldOctree = new Octree();
+  public readonly interactiveSeats: InteractiveSeat[] = [];
+  public readonly treePositions: Array<{ x: number; z: number }> = [];
+  public readonly trafficSignals: TrafficSignalSystem;
 
   private readonly assets: AssetManager;
   private readonly staticBuildGroup = new THREE.Group();
@@ -78,8 +82,15 @@ export class CoastalEnvironment {
     mergeStaticHierarchy(this.staticBuildGroup, this.visualGroup);
     this.staticBuildGroup.clear();
 
-    // 3. Build repeated world props as GPU InstancedMeshes (streetlamps, benches, trees, boulders)
+    // 3. Build repeated world props as GPU InstancedMeshes (streetlamps, traffic signals, benches, trees, boulders)
     this.buildInstancedStreetlamps();
+    this.trafficSignals = new TrafficSignalSystem(
+      this.visualGroup,
+      this.collisionGroup,
+      this.colliderMat,
+      this.unitBox,
+      this.assets
+    );
     this.buildInstancedBenches();
     this.buildInstancedTrees();
     this.buildInstancedCoastalRocks();
@@ -134,6 +145,9 @@ export class CoastalEnvironment {
   ): void {
     this.elapsed += dt;
     this.waterFrameCount++;
+
+    // 0. Synchronized Interlocked Traffic Lights & Pedestrian Crossing Signals
+    this.trafficSignals.update(dt, nightFactor);
 
     // 1. Update active ocean shader (Zero-GC!)
     if (this.useReflectiveWater && this.reflectiveWater) {
@@ -463,8 +477,19 @@ export class CoastalEnvironment {
     this.buildCrosswalk(0, -8.8, 8.4, false);
     this.buildCrosswalk(-6.2, -15.0, 9.2, true);
     this.buildCrosswalk(6.2, -15.0, 9.2, true);
+
+    // West Main Street signalized intersection (-52, -15)
     this.buildCrosswalk(-52, -21.0, 6.8, false);
+    this.buildCrosswalk(-52, -9.0, 6.8, false);
+    this.buildCrosswalk(-57.4, -15.0, 9.2, true);
+    this.buildCrosswalk(-46.6, -15.0, 9.2, true);
+
+    // East Main Street signalized intersection (+52, -15)
     this.buildCrosswalk(52, -21.0, 6.8, false);
+    this.buildCrosswalk(52, -9.0, 6.8, false);
+    this.buildCrosswalk(46.6, -15.0, 9.2, true);
+    this.buildCrosswalk(57.4, -15.0, 9.2, true);
+
     this.buildCrosswalk(0, 22.2, 8.4, false);
     this.buildCrosswalk(0, -47.0, 7.4, false);
     this.buildCrosswalk(0, -57.0, 7.4, false);
@@ -1115,6 +1140,11 @@ export class CoastalEnvironment {
       this.staticBuildGroup.add(cup);
     }
 
+    // Collect interactive cafe patio chairs so players can sit at storefront bistro tables!
+    for (const s of arch.patioSeats) {
+      this.interactiveSeats.push(s);
+    }
+
     return arch.patioTableTops;
   }
 
@@ -1247,41 +1277,125 @@ export class CoastalEnvironment {
   }
 
   private buildInstancedBenches(): void {
-    const benchSpecs: [number, number, number, boolean][] = [
-      [-60, 38.2, 0, false],
-      [-20, 38.2, 0, false],
-      [10, 38.2, 0, false],
-      [31, 38.2, 0, false],
-      [60, 38.2, 0, false],
-      [-28, -21.4, 0, false],
-      [28, -21.4, 0, false],
-      [-6.8, 2.0, Math.PI * 0.5, false],
-      [6.8, 2.0, -Math.PI * 0.5, false],
-      [PIER_SPEC.centerX, PIER_SPEC.zEnd - 1.5, 0, true],
+    // [x, z, rotY (0 = faces +Z Ocean!), onPier, label]
+    const benchSpecs: [number, number, number, boolean, string][] = [
+      // Scenic Waterfront Boardwalk & Promenade benches overlooking the sea view (+Z)
+      [-64, 37.2, 0, false, 'Sit & Rest'],
+      [-42, 37.2, 0, false, 'Sit & Rest'],
+      [-21, 37.2, 0, false, 'Sit & Rest'],
+      [15.5, 37.2, 0, false, 'Sit & Rest'],
+      [24.5, 37.2, 0, false, 'Sit & Rest'],
+      [42.0, 37.2, 0, false, 'Sit & Rest'],
+      [64.0, 37.2, 0, false, 'Sit & Rest'],
+      // Ocean Pier benches
+      [PIER_SPEC.centerX, PIER_SPEC.zEnd - 2.3, 0, true, 'Sit & Watch Sea'],
+      [PIER_SPEC.centerX - 2.35, 58.0, Math.PI * 0.5, true, 'Sit & Rest'],
+      // Park lawns & Town Main Street / Coastal Ave sidewalks
+      [-28, -21.4, 0, false, 'Sit & Rest'],
+      [28, -21.4, 0, false, 'Sit & Rest'],
+      [-6.8, 2.0, Math.PI * 0.5, false, 'Sit & Rest'],
+      [6.8, 2.0, -Math.PI * 0.5, false, 'Sit & Rest'],
+      [-22, -41.5, 0, false, 'Sit & Rest'],
+      [22, -41.5, 0, false, 'Sit & Rest'],
     ];
 
-    const seatG = new THREE.BoxGeometry(1.85, 0.07, 0.52);
-    seatG.translate(0, 0.44, 0);
-    const backG = new THREE.BoxGeometry(1.85, 0.44, 0.06);
-    backG.rotateX(-0.14);
-    backG.translate(0, 0.72, -0.23);
-    const woodGeo = mergeGeometries([normalizeForMerge(seatG), normalizeForMerge(backG)], false)!;
-    seatG.dispose();
-    backG.dispose();
+    // 1. Varnished Wooden Slats Geometry (4 contoured seat slats + 3 angled backrest slats with crisp gaps!)
+    const woodParts: THREE.BufferGeometry[] = [];
+    const addWood = (g: THREE.BufferGeometry) => {
+      woodParts.push(normalizeForMerge(g));
+      g.dispose();
+    };
+    const benchLen = 1.92;
+    // 4 seat slats gently tilted back 3°
+    for (let i = 0; i < 4; i++) {
+      const sz = -0.18 + i * 0.125;
+      const sy = 0.435 + i * 0.005;
+      const slat = new THREE.BoxGeometry(benchLen, 0.036, 0.098);
+      slat.rotateX(-0.05);
+      slat.translate(0, sy, sz);
+      addWood(slat);
+    }
+    // 3 ergonomic angled backrest slats (-15° recline) with visible gaps
+    for (let i = 0; i < 3; i++) {
+      const by = 0.58 + i * 0.132;
+      const bz = -0.235 - i * 0.028;
+      const slat = new THREE.BoxGeometry(benchLen, 0.102, 0.034);
+      slat.rotateX(-0.18);
+      slat.translate(0, by, bz);
+      addWood(slat);
+    }
+    const woodGeo = mergeGeometries(woodParts, false)!;
+    woodParts.forEach((g) => g.dispose());
 
-    const legL = new THREE.BoxGeometry(0.08, 0.44, 0.48);
-    legL.translate(-0.78, 0.22, 0);
-    const legR = new THREE.BoxGeometry(0.08, 0.44, 0.48);
-    legR.translate(0.78, 0.22, 0);
-    const metalGeo = mergeGeometries([normalizeForMerge(legL), normalizeForMerge(legR)], false)!;
-    legL.dispose();
-    legR.dispose();
+    // 2. Sculpted Matte Cast-Iron Curved Legs, Supports & Armrests Geometry (1 InstancedMesh!)
+    const metalParts: THREE.BufferGeometry[] = [];
+    const addMetal = (g: THREE.BufferGeometry) => {
+      metalParts.push(normalizeForMerge(g));
+      g.dispose();
+    };
+
+    for (const lx of [-0.82, 0.0, 0.82]) {
+      const isEnd = lx !== 0.0;
+      // Gently splayed front cast-iron leg
+      const frontLeg = new THREE.BoxGeometry(0.052, 0.46, 0.055);
+      frontLeg.rotateX(0.12);
+      frontLeg.translate(lx, 0.22, 0.21);
+      addMetal(frontLeg);
+
+      // Gently splayed rear cast-iron leg
+      const rearLeg = new THREE.BoxGeometry(0.052, 0.46, 0.055);
+      rearLeg.rotateX(-0.14);
+      rearLeg.translate(lx, 0.22, -0.22);
+      addMetal(rearLeg);
+
+      // Foot pads
+      for (const fz of [0.23, -0.24]) {
+        const foot = new THREE.BoxGeometry(0.08, 0.025, 0.09);
+        foot.translate(lx, 0.0125, fz);
+        addMetal(foot);
+      }
+
+      // Horizontal seat cradle rail
+      const rail = new THREE.BoxGeometry(0.05, 0.052, 0.48);
+      rail.translate(lx, 0.415, 0.0);
+      addMetal(rail);
+
+      // Curved diagonal under-seat scroll brace
+      const brace = new THREE.BoxGeometry(0.036, 0.26, 0.038);
+      brace.rotateX(0.68);
+      brace.translate(lx, 0.30, 0.0);
+      addMetal(brace);
+
+      // Angled backrest support spine
+      const backSpine = new THREE.BoxGeometry(0.048, 0.50, 0.048);
+      backSpine.rotateX(-0.18);
+      backSpine.translate(lx, 0.66, -0.255);
+      addMetal(backSpine);
+
+      // Sculpted rounded armrests on left & right ends
+      if (isEnd) {
+        const armPost = new THREE.BoxGeometry(0.048, 0.22, 0.048);
+        armPost.translate(lx, 0.53, 0.19);
+        addMetal(armPost);
+
+        const armTop = new THREE.BoxGeometry(0.068, 0.042, 0.48);
+        armTop.translate(lx, 0.64, -0.02);
+        addMetal(armTop);
+      }
+    }
+    // Lower longitudinal cast-iron stretcher tie-bar
+    const tieBar = new THREE.BoxGeometry(1.66, 0.032, 0.032);
+    tieBar.translate(0, 0.16, -0.02);
+    addMetal(tieBar);
+
+    const metalGeo = mergeGeometries(metalParts, false)!;
+    metalParts.forEach((g) => g.dispose());
 
     const matrices: THREE.Matrix4[] = [];
     const rotMat = new THREE.Matrix4();
     const posMat = new THREE.Matrix4();
 
-    for (const [bx, bz, rotY, onPier] of benchSpecs) {
+    benchSpecs.forEach(([bx, bz, rotY, onPier, label], idx) => {
       const by = onPier
         ? PIER_SPEC.deckY + 0.08
         : getTownProfileY(bz) + (bz > PROMENADE_START_Z ? 0.09 : 0.15);
@@ -1290,11 +1404,26 @@ export class CoastalEnvironment {
       matrices.push(new THREE.Matrix4().multiplyMatrices(posMat, rotMat));
 
       const col = new THREE.Mesh(this.unitBox, this.colliderMat);
-      col.scale.set(1.9, 0.9, 0.62);
-      col.position.set(bx, by + 0.45, bz);
+      col.scale.set(1.94, 0.92, 0.62);
+      col.position.set(bx, by + 0.46, bz);
       col.rotation.y = rotY;
       this.collisionGroup.add(col);
-    }
+
+      // Register bench as an interactive Sit & Rest location
+      const fwdX = Math.sin(rotY);
+      const fwdZ = Math.cos(rotY);
+      const seatPos = new THREE.Vector3(bx + fwdX * 0.06, by + 0.45, bz + fwdZ * 0.06);
+      const standPos = new THREE.Vector3(bx + fwdX * 0.88, by, bz + fwdZ * 0.88);
+      this.interactiveSeats.push({
+        id: `bench-${idx}`,
+        label,
+        seatPos,
+        standPos,
+        facingYaw: rotY,
+        seatHeight: 0.45,
+        kind: 'bench',
+      });
+    });
 
     this.visualGroup.add(
       createStaticInstancedMesh(woodGeo, this.assets.materials.darkWood, matrices, false, true)
@@ -1345,6 +1474,9 @@ export class CoastalEnvironment {
       [18, -107, 'pine', 1.35, false],
       [55, -106, 'cypress', 1.3, false],
     ];
+    for (const [tx, tz] of treePlacements) {
+      this.treePositions.push({ x: tx, z: tz });
+    }
 
     // Build merged canopy templates per tree species (castShadow = false, GPU wind sway!)
     const pineParts: THREE.BufferGeometry[] = [];
