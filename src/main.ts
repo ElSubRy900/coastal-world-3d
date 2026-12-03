@@ -436,6 +436,20 @@ class CoastalWorldApp {
     };
   }
 
+  public getInteractiveSeatsForTest() {
+    return this.environment.interactiveSeats.map((s) => ({
+      id: s.id,
+      kind: s.kind,
+      x: Number(s.seatPos.x.toFixed(2)),
+      y: Number(s.seatPos.y.toFixed(2)),
+      z: Number(s.seatPos.z.toFixed(2)),
+      seatHeight: s.seatHeight,
+      standX: Number(s.standPos.x.toFixed(2)),
+      standY: Number(s.standPos.y.toFixed(2)),
+      standZ: Number(s.standPos.z.toFixed(2)),
+    }));
+  }
+
   public getPlayerPosition(): { x: number; y: number; z: number } {
     return {
       x: Number(this.player.footPosition.x.toFixed(2)),

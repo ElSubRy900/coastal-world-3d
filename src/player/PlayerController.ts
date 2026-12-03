@@ -145,12 +145,13 @@ export class PlayerController {
   public sitOnSeat(seat: InteractiveSeat): void {
     this.activeSeat = seat;
     this.velocity.set(0, 0, 0);
+    // Exact floor elevation directly beneath the seat surface (zero double-offset or ground sinking!)
     this.seatAnchorFoot.set(
       seat.seatPos.x,
       seat.seatPos.y - seat.seatHeight,
       seat.seatPos.z
     );
-    // Naturally orient camera toward the seat's scenic view direction (e.g. ocean on boardwalk!)
+    // Naturally orient camera toward the seat's scenic view direction (e.g. ocean on boardwalk, table at café!)
     this.lookYaw = seat.facingYaw + Math.PI;
     this.lookPitch = -0.04;
     if (this.cameraMode === 'orbit') {
@@ -163,12 +164,13 @@ export class PlayerController {
   public standUp(): void {
     if (!this.activeSeat) return;
     const stand = this.activeSeat.standPos;
-    const groundY =
+    const surfaceY =
       stand.z >= 40
-        ? getTerrainHeight(stand.x, stand.z) + 0.04
-        : Math.max(this.seatAnchorFoot.y, getTownProfileY(stand.z) + 0.04);
-    this.capsule.start.set(stand.x, groundY + CAPSULE_RADIUS, stand.z);
-    this.capsule.end.set(stand.x, groundY + CAPSULE_HEIGHT, stand.z);
+        ? Math.max(stand.y, getTerrainHeight(stand.x, stand.z))
+        : Math.max(stand.y, this.seatAnchorFoot.y, getTerrainHeight(stand.x, stand.z), getTownProfileY(stand.z) + 0.16);
+    const safeGroundY = surfaceY + 0.05;
+    this.capsule.start.set(stand.x, safeGroundY + CAPSULE_RADIUS, stand.z);
+    this.capsule.end.set(stand.x, safeGroundY + CAPSULE_HEIGHT, stand.z);
     this.velocity.set(0, 0, 0);
     this.activeSeat = null;
     this.syncFootPosition();
