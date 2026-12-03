@@ -132,9 +132,10 @@ export class AssetManager {
       depthWrite: false,
       polygonOffset: true,
       polygonOffsetFactor: -2,
+      polygonOffsetUnits: -2,
     });
 
-    // Window interior variants (2 warm residential tones + 1 storefront tone to minimize draw calls)
+    // Single unified window materials whose emissive transitions smoothly day -> night (zero overlapping planes!)
     const windowInteriorTex = this.createWindowInteriorTexture(false);
     const shopInteriorTex = this.createWindowInteriorTexture(true);
 
@@ -149,6 +150,9 @@ export class AssetManager {
         roughness: 0.12,
         metalness: 0.75,
         envMapIntensity: 1.4,
+        polygonOffset: true,
+        polygonOffsetFactor: -2,
+        polygonOffsetUnits: -2,
       });
       this.windowMaterials.push(mat);
     }
@@ -162,6 +166,9 @@ export class AssetManager {
       roughness: 0.09,
       metalness: 0.68,
       envMapIntensity: 1.5,
+      polygonOffset: true,
+      polygonOffsetFactor: -2,
+      polygonOffsetUnits: -2,
     });
     this.shopWindowMaterials.push(shopMat);
 
@@ -261,6 +268,9 @@ export class AssetManager {
       roughnessUrl: './assets/textures/sand_roughness.png',
       normalScale: 0.35,
     });
+    sandWet.polygonOffset = true;
+    sandWet.polygonOffsetFactor = -2;
+    sandWet.polygonOffsetUnits = -2;
 
     const grass = this.createPBRMaterial({
       baseColor: 0x8ea87c,

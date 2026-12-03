@@ -6,6 +6,8 @@ export type WeatherMode = 'auto' | 'live' | WeatherPreset;
 
 export type QualityPreset = 'low' | 'medium' | 'high' | 'ultra';
 
+export type SurfaceType = 'wood' | 'pavement' | 'sand' | 'grass';
+
 export interface GameSettings {
   cameraMode: CameraMode;
   weatherMode: WeatherMode;
@@ -14,6 +16,7 @@ export interface GameSettings {
   cycleSpeed: number; // multiplier 0.2..5
   quality: QualityPreset;
   soundEnabled: boolean;
+  soundVolume: number; // 0..1 (default 0.85)
 }
 
 export interface MovementInputState {

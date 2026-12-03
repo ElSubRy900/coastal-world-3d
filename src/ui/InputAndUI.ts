@@ -16,6 +16,7 @@ export interface UICallbacks {
   onCycleSpeedChange: (speed: number) => void;
   onQualityChange: (quality: QualityPreset) => void;
   onSoundToggle: (enabled: boolean) => void;
+  onVolumeChange: (volume: number) => void;
   onFirstInteraction: () => void;
 }
 
@@ -44,7 +45,6 @@ export class InputAndUI {
   private readonly lookPointers = new Map<number, { x: number; y: number }>();
   private lastPinchDist: number | null = null;
   private readonly keyState = new Set<string>();
-  private interacted = false;
 
   private readonly joystickBase: HTMLElement;
   private readonly joystickKnob: HTMLElement;
@@ -58,6 +58,9 @@ export class InputAndUI {
   private readonly speedSlider: HTMLInputElement;
   private readonly speedLabel: HTMLElement;
   private readonly weatherBadge: HTMLElement;
+  private readonly audioToggle: HTMLInputElement;
+  private readonly volumeSlider: HTMLInputElement;
+  private readonly volumeLabel: HTMLElement;
 
   constructor(
     viewportEl: HTMLElement,
@@ -79,6 +82,9 @@ export class InputAndUI {
     this.speedSlider = document.getElementById('slider-cycle-speed') as HTMLInputElement;
     this.speedLabel = document.getElementById('label-speed-value') as HTMLElement;
     this.weatherBadge = document.getElementById('weather-status-badge') as HTMLElement;
+    this.audioToggle = document.getElementById('toggle-audio') as HTMLInputElement;
+    this.volumeSlider = document.getElementById('slider-volume') as HTMLInputElement;
+    this.volumeLabel = document.getElementById('label-volume-value') as HTMLElement;
 
     this.setupAnalogJoystick();
     this.setupViewportMultiTouchLook(viewportEl);
@@ -106,10 +112,7 @@ export class InputAndUI {
   }
 
   private notifyInteraction(): void {
-    if (!this.interacted) {
-      this.interacted = true;
-      this.callbacks.onFirstInteraction();
-    }
+    this.callbacks.onFirstInteraction();
   }
 
   private syncInitialUIState(): void {
@@ -121,6 +124,10 @@ export class InputAndUI {
     camButtons.forEach((btn) => {
       btn.classList.toggle('active', btn.dataset.camera === this.settings.cameraMode);
     });
+    this.audioToggle.checked = this.settings.soundEnabled;
+    const volPct = Math.round(this.settings.soundVolume * 100);
+    this.volumeSlider.value = String(volPct);
+    this.volumeLabel.textContent = `${volPct}%`;
   }
 
   private setupAnalogJoystick(): void {
@@ -412,10 +419,17 @@ export class InputAndUI {
       });
     }
 
-    const audioToggle = document.getElementById('toggle-audio') as HTMLInputElement;
-    audioToggle.addEventListener('change', () => {
-      this.settings.soundEnabled = audioToggle.checked;
+    this.audioToggle.addEventListener('change', () => {
+      this.settings.soundEnabled = this.audioToggle.checked;
       this.callbacks.onSoundToggle(this.settings.soundEnabled);
+    });
+
+    this.volumeSlider.addEventListener('input', () => {
+      const pct = Math.max(0, Math.min(100, parseInt(this.volumeSlider.value, 10) || 0));
+      const vol = pct / 100;
+      this.settings.soundVolume = vol;
+      this.volumeLabel.textContent = `${pct}%`;
+      this.callbacks.onVolumeChange(vol);
     });
   }
 

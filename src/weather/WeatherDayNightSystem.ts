@@ -96,6 +96,7 @@ export class WeatherDayNightSystem {
   public nightFactor = 0;
   public windStrength = 0.18;
   public rainIntensity = 0;
+  public wetness = 0;
   public activePreset: WeatherPreset = 'clear';
   public statusLabel = 'Dynamic · Clear';
 
@@ -144,6 +145,9 @@ export class WeatherDayNightSystem {
   private readonly tmpSunVec = new THREE.Vector3();
   private readonly tmpMoonVec = new THREE.Vector3();
   private readonly tmpSkySunVec = new THREE.Vector3();
+  private readonly tmpWorldUp = new THREE.Vector3(0, 1, 0);
+  private readonly tmpLightRight = new THREE.Vector3();
+  private readonly tmpLightUp = new THREE.Vector3();
   private readonly tmpSunWarmth = new THREE.Color();
   private readonly tmpCloudTint = new THREE.Color();
   private readonly tmpFogColor = new THREE.Color();
@@ -177,9 +181,9 @@ export class WeatherDayNightSystem {
     this.assets = assets;
     this.onThunder = onThunder;
 
-    // 1. Atmospheric Sky Shader
+    // 1. Atmospheric Sky Shader (fits cleanly inside camera.far = 1400 for crisp depth precision)
     this.sky = new Sky();
-    this.sky.scale.setScalar(4500);
+    this.sky.scale.setScalar(1250);
     this.sky.matrixAutoUpdate = false;
     this.sky.updateMatrix();
     scene.add(this.sky);
@@ -191,7 +195,7 @@ export class WeatherDayNightSystem {
     this.fog = new THREE.FogExp2(0x8bbbe0, 0.0011);
     scene.fog = this.fog;
 
-    // 3. Strictly ONE shadow-casting light (Sun DirectionalLight) with tight ±55m 1024x1024 frustum
+    // 3. Strictly ONE shadow-casting light (Sun DirectionalLight) with tight ±55m texel-snapped frustum
     this.hemiLight = new THREE.HemisphereLight(0x8dc2eb, 0x695e4f, 1.3);
     scene.add(this.hemiLight);
 
@@ -205,8 +209,8 @@ export class WeatherDayNightSystem {
     this.sunLight.shadow.camera.right = d;
     this.sunLight.shadow.camera.top = d;
     this.sunLight.shadow.camera.bottom = -d;
-    this.sunLight.shadow.bias = -0.0005;
-    this.sunLight.shadow.normalBias = 0.03;
+    this.sunLight.shadow.bias = -0.0006;
+    this.sunLight.shadow.normalBias = 0.04;
     scene.add(this.sunLight);
     scene.add(this.sunLight.target);
 
@@ -233,7 +237,7 @@ export class WeatherDayNightSystem {
       opacity: 0,
       fog: false,
     });
-    this.moonMesh = new THREE.Mesh(new THREE.SphereGeometry(28, 14, 14), this.moonMat);
+    this.moonMesh = new THREE.Mesh(new THREE.SphereGeometry(22, 14, 14), this.moonMat);
     this.moonMesh.visible = false;
     scene.add(this.moonMesh);
 
@@ -344,6 +348,7 @@ export class WeatherDayNightSystem {
 
     this.windStrength = this.cur.windStrength;
     this.rainIntensity = this.cur.rainIntensity;
+    this.wetness = this.cur.wetness;
 
     // Update wet roads/sidewalks roughness & reflections
     this.assets.setWetness(this.cur.wetness);
@@ -391,10 +396,30 @@ export class WeatherDayNightSystem {
     );
     this.assets.setNightFactor(effectiveLampFactor);
 
-    // 4. Update Single Shadow-Casting Sun Light + Non-Shadow Moon & Hemisphere Lights
-    const snapX = Math.round(playerPos.x * 0.5) * 2;
-    const snapZ = Math.round(playerPos.z * 0.5) * 2;
-    this.sunLight.target.position.set(snapX, playerPos.y, snapZ);
+    // 4. Texel-Snapped Single Shadow-Casting Sun Light (eliminates shadow edge shimmer while walking)
+    const shadowSpan = 110.0; // ±55m ortho frustum
+    const shadowMapRes = Math.max(256, this.sunLight.shadow.mapSize.x);
+    const texelSize = shadowSpan / shadowMapRes;
+
+    if (Math.abs(this.tmpSunVec.y) > 0.98) {
+      this.tmpWorldUp.set(0, 0, 1);
+    } else {
+      this.tmpWorldUp.set(0, 1, 0);
+    }
+    this.tmpLightRight.crossVectors(this.tmpWorldUp, this.tmpSunVec).normalize();
+    this.tmpLightUp.crossVectors(this.tmpSunVec, this.tmpLightRight).normalize();
+
+    const projRight = Math.round(playerPos.dot(this.tmpLightRight) / texelSize) * texelSize;
+    const projUp = Math.round(playerPos.dot(this.tmpLightUp) / texelSize) * texelSize;
+    const projFwd = playerPos.dot(this.tmpSunVec);
+
+    this.sunLight.target.position
+      .set(0, 0, 0)
+      .addScaledVector(this.tmpLightRight, projRight)
+      .addScaledVector(this.tmpLightUp, projUp)
+      .addScaledVector(this.tmpSunVec, projFwd);
+    this.sunLight.target.updateMatrixWorld();
+
     this.sunLight.position
       .copy(this.tmpSunVec)
       .multiplyScalar(95)
@@ -404,7 +429,8 @@ export class WeatherDayNightSystem {
     this.sunLight.color.copy(this.tmpSunWarmth);
     this.sunLight.intensity = dayFactor * 5.2 * this.cur.sunDimming;
 
-    this.moonLight.target.position.set(snapX, playerPos.y, snapZ);
+    this.moonLight.target.position.set(playerPos.x, playerPos.y, playerPos.z);
+    this.moonLight.target.updateMatrixWorld();
     this.moonLight.position
       .copy(this.tmpMoonVec)
       .multiplyScalar(95)
@@ -425,7 +451,7 @@ export class WeatherDayNightSystem {
     if (showNightSky) {
       this.moonMesh.position
         .copy(this.tmpMoonVec)
-        .multiplyScalar(1350);
+        .multiplyScalar(1080);
       this.moonMesh.position.x += cameraPos.x;
       this.moonMesh.position.z += cameraPos.z;
       this.moonMat.opacity = this.nightFactor * Math.max(0.15, clearSkyVis);
@@ -514,7 +540,7 @@ export class WeatherDayNightSystem {
     for (let i = 0; i < count; i++) {
       const theta = rand() * Math.PI * 2;
       const phi = Math.acos(0.06 + rand() * 0.94);
-      const r = 1550;
+      const r = 1150;
       positions[i * 3] = r * Math.sin(phi) * Math.cos(theta);
       positions[i * 3 + 1] = r * Math.cos(phi);
       positions[i * 3 + 2] = r * Math.sin(phi) * Math.sin(theta);

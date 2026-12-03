@@ -280,26 +280,42 @@ export class ArchitectureBuilder {
       );
     }
 
-    // Front door (recessed wooden door + white frame + warm sconce)
+    // Front door (true 3-sided white frame + cleanly offset wooden door leaf — zero coplanar overlap!)
     const doorW = 1.05;
     const doorH = 2.18;
+    const dFrame = 0.10;
+    // Top lintel
     group.add(
       this.makeMesh(
-        new THREE.BoxGeometry(doorW + 0.2, doorH + 0.12, 0.12),
+        new THREE.BoxGeometry(doorW + dFrame * 2, dFrame, 0.10),
         this.assets.materials.trimWhite,
         0,
-        plinthH + doorH * 0.5,
-        d * 0.5 + 0.03,
+        plinthH + doorH + dFrame * 0.5,
+        d * 0.5 + 0.06,
         false
       )
     );
+    // Left & right jambs
+    for (const side of [-1, 1]) {
+      group.add(
+        this.makeMesh(
+          new THREE.BoxGeometry(dFrame, doorH, 0.10),
+          this.assets.materials.trimWhite,
+          side * (doorW * 0.5 + dFrame * 0.5),
+          plinthH + doorH * 0.5,
+          d * 0.5 + 0.06,
+          false
+        )
+      );
+    }
+    // Door panel cleanly proud of exterior wall (+0.04m..+0.07m)
     group.add(
       this.makeMesh(
-        new THREE.BoxGeometry(doorW, doorH, 0.08),
+        new THREE.BoxGeometry(doorW, doorH, 0.03),
         this.assets.materials.darkWood,
         0,
         plinthH + doorH * 0.5,
-        d * 0.5 + 0.05,
+        d * 0.5 + 0.055,
         false
       )
     );
@@ -544,53 +560,74 @@ export class ArchitectureBuilder {
       )
     );
 
-    // Central recessed shop doorway + flanking large display windows
+    // Central recessed shop doorway + flanking large display windows (true 4-sided hollow frames, zero coplanar backing!)
+    const addFramedShopGlass = (
+      cx: number,
+      cy: number,
+      glassW: number,
+      glassH: number,
+      hasBottomRail: boolean
+    ) => {
+      const fThick = 0.09;
+      const fDepth = 0.10;
+      const fZ = d * 0.5 + 0.06;
+      // Top frame rail
+      group.add(
+        this.makeMesh(
+          new THREE.BoxGeometry(glassW + fThick * 2, fThick, fDepth),
+          this.assets.materials.darkMetal,
+          cx,
+          cy + glassH * 0.5 + fThick * 0.5,
+          fZ,
+          false
+        )
+      );
+      if (hasBottomRail) {
+        group.add(
+          this.makeMesh(
+            new THREE.BoxGeometry(glassW + fThick * 2, fThick, fDepth),
+            this.assets.materials.darkMetal,
+            cx,
+            cy - glassH * 0.5 - fThick * 0.5,
+            fZ,
+            false
+          )
+        );
+      }
+      // Left & right vertical mullions
+      for (const s of [-1, 1]) {
+        group.add(
+          this.makeMesh(
+            new THREE.BoxGeometry(fThick, glassH, fDepth),
+            this.assets.materials.darkMetal,
+            cx + s * (glassW * 0.5 + fThick * 0.5),
+            cy,
+            fZ,
+            false
+          )
+        );
+      }
+      // Single unified glass pane cleanly offset +0.04m..+0.07m proud of building wall (zero overlap!)
+      group.add(
+        this.makeMesh(
+          new THREE.BoxGeometry(glassW, glassH, 0.03),
+          shopWinMat,
+          cx,
+          cy,
+          d * 0.5 + 0.055,
+          false
+        )
+      );
+    };
+
     const doorW = 1.45;
     const doorH = 2.65;
-    group.add(
-      this.makeMesh(
-        new THREE.BoxGeometry(doorW + 0.18, doorH + 0.1, 0.14),
-        this.assets.materials.darkMetal,
-        0,
-        doorH * 0.5 + 0.15,
-        d * 0.5 + 0.02,
-        false
-      )
-    );
-    group.add(
-      this.makeMesh(
-        new THREE.BoxGeometry(doorW, doorH, 0.08),
-        shopWinMat,
-        0,
-        doorH * 0.5 + 0.15,
-        d * 0.5 + 0.04,
-        false
-      )
-    );
+    addFramedShopGlass(0, doorH * 0.5 + 0.15, doorW, doorH, false);
 
     const bayW = Math.max(1.8, (w - doorW - 1.8) * 0.44);
     for (const side of [-1, 1]) {
       const bx = side * (doorW * 0.5 + 0.45 + bayW * 0.5);
-      group.add(
-        this.makeMesh(
-          new THREE.BoxGeometry(bayW + 0.16, 2.25, 0.14),
-          this.assets.materials.darkMetal,
-          bx,
-          1.82,
-          d * 0.5 + 0.02,
-          false
-        )
-      );
-      group.add(
-        this.makeMesh(
-          new THREE.BoxGeometry(bayW, 2.05, 0.08),
-          shopWinMat,
-          bx,
-          1.82,
-          d * 0.5 + 0.05,
-          false
-        )
-      );
+      addFramedShopGlass(bx, 1.82, bayW, 2.05, true);
     }
 
     // Sloped coastal fabric awning over storefront (uses shared cached material for single-draw-call batching)
@@ -672,17 +709,17 @@ export class ArchitectureBuilder {
     winGroup.position.set(x, y, z);
     winGroup.rotation.y = rotY;
 
-    // 4-sided proud white window frame moldings + stone sill so recessed glass is 100% visible & glows warmly at night
+    // 4-sided proud white window frame moldings + stone sill so recessed glass is 100% clear of wall face
     const frameThick = 0.09;
-    const frameDepth = 0.08;
-    // Top & bottom frame bars
+    const frameDepth = 0.10;
+    // Top & bottom frame bars (z: +0.01m..+0.11m)
     winGroup.add(
       this.makeMesh(
         new THREE.BoxGeometry(winW + frameThick * 2, frameThick, frameDepth),
         this.assets.materials.trimWhite,
         0,
         winH * 0.5 + frameThick * 0.5,
-        0.04,
+        0.06,
         false
       )
     );
@@ -692,7 +729,7 @@ export class ArchitectureBuilder {
         this.assets.materials.trimWhite,
         0,
         -winH * 0.5 - frameThick * 0.5,
-        0.04,
+        0.06,
         false
       )
     );
@@ -704,7 +741,7 @@ export class ArchitectureBuilder {
           this.assets.materials.trimWhite,
           side * (winW * 0.5 + frameThick * 0.5),
           0,
-          0.04,
+          0.06,
           false
         )
       );
@@ -713,23 +750,23 @@ export class ArchitectureBuilder {
     // Stone sill
     winGroup.add(
       this.makeMesh(
-        new THREE.BoxGeometry(winW + 0.28, 0.09, 0.18),
+        new THREE.BoxGeometry(winW + 0.28, 0.09, 0.20),
         this.assets.materials.seawallStone,
         0,
         -winH * 0.5 - frameThick - 0.03,
-        0.06,
+        0.08,
         false
       )
     );
 
-    // Recessed glass pane (proud of exterior wall face z=0 so zero Z-fighting or occlusion!)
+    // Single unified glass pane cleanly offset +0.04m..+0.07m outward from wall face (zero Z-fighting!)
     winGroup.add(
       this.makeMesh(
-        new THREE.BoxGeometry(winW, winH, 0.04),
+        new THREE.BoxGeometry(winW, winH, 0.03),
         glassMat,
         0,
         0,
-        0.025,
+        0.055,
         false
       )
     );
@@ -739,11 +776,11 @@ export class ArchitectureBuilder {
       for (const side of [-1, 1]) {
         winGroup.add(
           this.makeMesh(
-            new THREE.BoxGeometry(shutterW, winH + 0.04, 0.05),
+            new THREE.BoxGeometry(shutterW, winH + 0.04, 0.04),
             this.assets.materials.darkMetal,
-            side * (winW * 0.5 + shutterW * 0.5 + 0.06),
+            side * (winW * 0.5 + frameThick + shutterW * 0.5 + 0.02),
             0,
-            0.05,
+            0.065,
             false
           )
         );
