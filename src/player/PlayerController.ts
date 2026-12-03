@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import { Capsule } from 'three/addons/math/Capsule.js';
 import { Octree } from 'three/addons/math/Octree.js';
-import type { CameraMode, MovementInputState, SurfaceType } from '../types';
+import type { CameraMode, InteractiveSeat, MovementInputState, SurfaceType } from '../types';
 import { PlayerAvatar } from './PlayerAvatar';
 import {
   WATERLINE_Z,
@@ -12,6 +12,7 @@ import {
 
 const CAPSULE_RADIUS = 0.35;
 const CAPSULE_HEIGHT = 1.70;
+const SEATED_EYE_HEIGHT = 1.22;
 const GRAVITY = 22.0;
 const MIN_WALK_SPEED = 1.25;
 const MAX_WALK_SPEED = 4.2;
@@ -31,6 +32,11 @@ export class PlayerController {
 
   private cameraMode: CameraMode = 'third';
   private onFloor = false;
+
+  // Interactive seating state
+  private activeSeat: InteractiveSeat | null = null;
+  private sitBlend = 0;
+  private readonly seatAnchorFoot = new THREE.Vector3();
 
   // 1st & 3rd person look angles (yaw=Math.PI looks toward +Z Ocean)
   private lookYaw = Math.PI;
@@ -106,7 +112,72 @@ export class PlayerController {
     return this.cameraMode;
   }
 
+  public isSeated(): boolean {
+    return this.activeSeat !== null;
+  }
+
+  public getActiveSeat(): InteractiveSeat | null {
+    return this.activeSeat;
+  }
+
+  public findNearestSeat(seats: InteractiveSeat[], maxDist = 2.2): InteractiveSeat | null {
+    let best: InteractiveSeat | null = null;
+    let bestDistSq = maxDist * maxDist;
+    const px = this.footPosition.x;
+    const py = this.footPosition.y;
+    const pz = this.footPosition.z;
+
+    for (let i = 0; i < seats.length; i++) {
+      const s = seats[i];
+      const dy = Math.abs(s.seatPos.y - s.seatHeight - py);
+      if (dy > 1.3) continue;
+      const dx = s.seatPos.x - px;
+      const dz = s.seatPos.z - pz;
+      const dSq = dx * dx + dz * dz;
+      if (dSq < bestDistSq) {
+        bestDistSq = dSq;
+        best = s;
+      }
+    }
+    return best;
+  }
+
+  public sitOnSeat(seat: InteractiveSeat): void {
+    this.activeSeat = seat;
+    this.velocity.set(0, 0, 0);
+    this.seatAnchorFoot.set(
+      seat.seatPos.x,
+      seat.seatPos.y - seat.seatHeight,
+      seat.seatPos.z
+    );
+    // Naturally orient camera toward the seat's scenic view direction (e.g. ocean on boardwalk!)
+    this.lookYaw = seat.facingYaw + Math.PI;
+    this.lookPitch = -0.04;
+    if (this.cameraMode === 'orbit') {
+      this.orbitYaw = seat.facingYaw + 0.65;
+      this.orbitPitch = 0.28;
+      this.orbitDistance = Math.min(this.orbitDistance, 4.6);
+    }
+  }
+
+  public standUp(): void {
+    if (!this.activeSeat) return;
+    const stand = this.activeSeat.standPos;
+    const groundY =
+      stand.z >= 40
+        ? getTerrainHeight(stand.x, stand.z) + 0.04
+        : Math.max(this.seatAnchorFoot.y, getTownProfileY(stand.z) + 0.04);
+    this.capsule.start.set(stand.x, groundY + CAPSULE_RADIUS, stand.z);
+    this.capsule.end.set(stand.x, groundY + CAPSULE_HEIGHT, stand.z);
+    this.velocity.set(0, 0, 0);
+    this.activeSeat = null;
+    this.syncFootPosition();
+  }
+
   public setPoseForTest(x: number, z: number, lookYaw?: number, lookPitch?: number): void {
+    this.activeSeat = null;
+    this.sitBlend = 0;
+    this.avatar.resetSitBlend();
     const y =
       z >= 40
         ? getTerrainHeight(x, z) + 0.12
@@ -151,6 +222,40 @@ export class PlayerController {
 
   public update(dt: number, input: MovementInputState): void {
     const clampedDt = Math.min(dt, 0.05);
+
+    // Pushing the bottom-left joystick (or pressing WASD) automatically stands up cleanly!
+    if (this.activeSeat && input.magnitude > 0.22) {
+      this.standUp();
+    }
+
+    const seatedNow = this.activeSeat !== null;
+    this.sitBlend = THREE.MathUtils.lerp(
+      this.sitBlend,
+      seatedNow ? 1.0 : 0.0,
+      Math.min(1, clampedDt * 8.0)
+    );
+
+    if (seatedNow && this.activeSeat) {
+      // Smoothly settle player onto seat slats without colliding against bench box
+      const settleK = Math.min(1, clampedDt * 12.0);
+      this.footPosition.lerp(this.seatAnchorFoot, settleK);
+      this.capsule.start.set(
+        this.footPosition.x,
+        this.footPosition.y + CAPSULE_RADIUS,
+        this.footPosition.z
+      );
+      this.capsule.end.set(
+        this.footPosition.x,
+        this.footPosition.y + CAPSULE_HEIGHT,
+        this.footPosition.z
+      );
+      this.velocity.set(0, 0, 0);
+      this.onFloor = true;
+
+      this.avatar.update(clampedDt, this.footPosition, 0, this.activeSeat.facingYaw, true);
+      this.updateCamera(clampedDt, 0);
+      return;
+    }
 
     // Camera-relative 360° movement basis
     const refYaw = this.cameraMode === 'orbit' ? this.orbitYaw : this.lookYaw;
@@ -220,7 +325,7 @@ export class PlayerController {
       avatarTargetYaw = Math.atan2(this.tmpWishDir.x, this.tmpWishDir.z);
     }
 
-    this.avatar.update(clampedDt, this.footPosition, horizSpeed, avatarTargetYaw);
+    this.avatar.update(clampedDt, this.footPosition, horizSpeed, avatarTargetYaw, false);
     this.updateCamera(clampedDt, horizSpeed);
   }
 
@@ -322,8 +427,9 @@ export class PlayerController {
       const bobY = Math.sin(this.headBobPhase * 2.0) * 0.032 * bobWeight;
       const bobSide = Math.cos(this.headBobPhase) * 0.016 * bobWeight;
 
+      const eyeHeight = THREE.MathUtils.lerp(CAPSULE_HEIGHT, SEATED_EYE_HEIGHT, this.sitBlend);
       const eyeX = this.footPosition.x + Math.cos(this.lookYaw) * bobSide;
-      const eyeY = this.footPosition.y + CAPSULE_HEIGHT + bobY;
+      const eyeY = this.footPosition.y + eyeHeight + bobY * (1 - this.sitBlend);
       const eyeZ = this.footPosition.z - Math.sin(this.lookYaw) * bobSide;
 
       this.camera.position.set(eyeX, eyeY, eyeZ);
@@ -335,16 +441,17 @@ export class PlayerController {
     }
 
     if (this.cameraMode === 'third') {
-      const shoulderRightX = Math.cos(this.lookYaw) * 0.34;
-      const shoulderRightZ = -Math.sin(this.lookYaw) * 0.34;
+      const shoulderScale = 1 - this.sitBlend * 0.55;
+      const shoulderRightX = Math.cos(this.lookYaw) * 0.34 * shoulderScale;
+      const shoulderRightZ = -Math.sin(this.lookYaw) * 0.34 * shoulderScale;
 
       this.tmpCamTarget.set(
         this.footPosition.x + shoulderRightX * 0.5,
-        this.footPosition.y + 1.48,
+        this.footPosition.y + THREE.MathUtils.lerp(1.48, 1.06, this.sitBlend),
         this.footPosition.z + shoulderRightZ * 0.5
       );
 
-      const maxDist = 3.35;
+      const maxDist = THREE.MathUtils.lerp(3.35, 3.65, this.sitBlend);
       const cosPitch = Math.cos(this.lookPitch);
       const dirX = Math.sin(this.lookYaw) * cosPitch;
       const dirY = -Math.sin(this.lookPitch);
@@ -387,7 +494,7 @@ export class PlayerController {
     // 360° Free Orbit & Zoom Camera centered on Player
     this.tmpCamTarget.set(
       this.footPosition.x,
-      this.footPosition.y + 1.25,
+      this.footPosition.y + THREE.MathUtils.lerp(1.25, 0.96, this.sitBlend),
       this.footPosition.z
     );
 

@@ -15,8 +15,12 @@ export interface UICallbacks {
   onManualTimeChange: (hours: number) => void;
   onCycleSpeedChange: (speed: number) => void;
   onQualityChange: (quality: QualityPreset) => void;
+  onMusicToggle: (enabled: boolean) => void;
+  onMusicVolumeChange: (volume: number) => void;
   onSoundToggle: (enabled: boolean) => void;
   onVolumeChange: (volume: number) => void;
+  onSitActionClick: () => void;
+  onViewportTap: (clientX: number, clientY: number) => void;
   onFirstInteraction: () => void;
 }
 
@@ -42,13 +46,18 @@ export class InputAndUI {
   private joyY = 0;
   private joyMag = 0;
 
-  private readonly lookPointers = new Map<number, { x: number; y: number }>();
+  private readonly lookPointers = new Map<
+    number,
+    { x: number; y: number; startX: number; startY: number; startTime: number }
+  >();
   private lastPinchDist: number | null = null;
   private readonly keyState = new Set<string>();
 
   private readonly joystickBase: HTMLElement;
   private readonly joystickKnob: HTMLElement;
   private readonly settingsBtn: HTMLButtonElement;
+  private readonly sitActionBtn: HTMLButtonElement;
+  private readonly sitActionLabel: HTMLElement;
   private readonly backdropEl: HTMLElement;
   private readonly modalEl: HTMLElement;
   private readonly closeBtn: HTMLButtonElement;
@@ -58,9 +67,16 @@ export class InputAndUI {
   private readonly speedSlider: HTMLInputElement;
   private readonly speedLabel: HTMLElement;
   private readonly weatherBadge: HTMLElement;
+  private readonly musicToggle: HTMLInputElement;
+  private readonly musicVolumeSlider: HTMLInputElement;
+  private readonly musicVolumeLabel: HTMLElement;
   private readonly audioToggle: HTMLInputElement;
   private readonly volumeSlider: HTMLInputElement;
   private readonly volumeLabel: HTMLElement;
+
+  private sitPromptVisible = false;
+  private sitPromptSeated = false;
+  private sitPromptText = '';
 
   constructor(
     viewportEl: HTMLElement,
@@ -73,6 +89,8 @@ export class InputAndUI {
     this.joystickBase = document.getElementById('joystick-base') as HTMLElement;
     this.joystickKnob = document.getElementById('joystick-knob') as HTMLElement;
     this.settingsBtn = document.getElementById('btn-settings') as HTMLButtonElement;
+    this.sitActionBtn = document.getElementById('btn-sit-action') as HTMLButtonElement;
+    this.sitActionLabel = document.getElementById('sit-action-label') as HTMLElement;
     this.backdropEl = document.getElementById('settings-backdrop') as HTMLElement;
     this.modalEl = document.getElementById('settings-modal') as HTMLElement;
     this.closeBtn = document.getElementById('btn-close-settings') as HTMLButtonElement;
@@ -82,6 +100,9 @@ export class InputAndUI {
     this.speedSlider = document.getElementById('slider-cycle-speed') as HTMLInputElement;
     this.speedLabel = document.getElementById('label-speed-value') as HTMLElement;
     this.weatherBadge = document.getElementById('weather-status-badge') as HTMLElement;
+    this.musicToggle = document.getElementById('toggle-music') as HTMLInputElement;
+    this.musicVolumeSlider = document.getElementById('slider-music-volume') as HTMLInputElement;
+    this.musicVolumeLabel = document.getElementById('label-music-volume-value') as HTMLElement;
     this.audioToggle = document.getElementById('toggle-audio') as HTMLInputElement;
     this.volumeSlider = document.getElementById('slider-volume') as HTMLInputElement;
     this.volumeLabel = document.getElementById('label-volume-value') as HTMLElement;
@@ -90,8 +111,34 @@ export class InputAndUI {
     this.setupViewportMultiTouchLook(viewportEl);
     this.setupKeyboardSupport();
     this.setupSettingsModal();
+    this.setupSitActionButton();
     this.syncInitialUIState();
     this.updateTimeReadout(this.settings.timeOfDay);
+  }
+
+  public setSitPrompt(visible: boolean, seated: boolean, label = 'Sit & Rest'): void {
+    const nextText = seated ? 'Stand Up' : label;
+    if (
+      visible === this.sitPromptVisible &&
+      seated === this.sitPromptSeated &&
+      nextText === this.sitPromptText
+    ) {
+      return;
+    }
+    this.sitPromptVisible = visible;
+    this.sitPromptSeated = seated;
+    this.sitPromptText = nextText;
+
+    if (visible) {
+      this.sitActionLabel.textContent = nextText;
+      this.sitActionBtn.setAttribute('aria-label', nextText);
+      this.sitActionBtn.hidden = false;
+      this.sitActionBtn.classList.toggle('seated', seated);
+      this.sitActionBtn.classList.add('visible');
+    } else {
+      this.sitActionBtn.classList.remove('visible', 'seated');
+      this.sitActionBtn.hidden = true;
+    }
   }
 
   public updateTimeReadout(hours: number): void {
@@ -115,6 +162,17 @@ export class InputAndUI {
     this.callbacks.onFirstInteraction();
   }
 
+  private setupSitActionButton(): void {
+    this.sitActionBtn.addEventListener('pointerdown', (e) => {
+      e.stopPropagation();
+    });
+    this.sitActionBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.notifyInteraction();
+      this.callbacks.onSitActionClick();
+    });
+  }
+
   private syncInitialUIState(): void {
     const qualityButtons = document.querySelectorAll<HTMLButtonElement>('[data-quality]');
     qualityButtons.forEach((btn) => {
@@ -124,6 +182,11 @@ export class InputAndUI {
     camButtons.forEach((btn) => {
       btn.classList.toggle('active', btn.dataset.camera === this.settings.cameraMode);
     });
+    this.musicToggle.checked = this.settings.musicEnabled;
+    const musicPct = Math.round(this.settings.musicVolume * 100);
+    this.musicVolumeSlider.value = String(musicPct);
+    this.musicVolumeLabel.textContent = `${musicPct}%`;
+
     this.audioToggle.checked = this.settings.soundEnabled;
     const volPct = Math.round(this.settings.soundVolume * 100);
     this.volumeSlider.value = String(volPct);
@@ -220,7 +283,13 @@ export class InputAndUI {
       } catch {
         // Synthetic events gracefully ignore capture
       }
-      this.lookPointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      this.lookPointers.set(e.pointerId, {
+        x: e.clientX,
+        y: e.clientY,
+        startX: e.clientX,
+        startY: e.clientY,
+        startTime: performance.now(),
+      });
       if (this.lookPointers.size === 2) {
         this.lastPinchDist = this.computePinchDistance();
       }
@@ -251,8 +320,17 @@ export class InputAndUI {
     });
 
     const endLookPointer = (e: PointerEvent) => {
+      const rec = this.lookPointers.get(e.pointerId);
+      const wasSingle = this.lookPointers.size === 1;
       if (this.lookPointers.delete(e.pointerId) && this.lookPointers.size < 2) {
         this.lastPinchDist = null;
+      }
+      if (rec && wasSingle && e.type === 'pointerup') {
+        const moveDist = Math.hypot(e.clientX - rec.startX, e.clientY - rec.startY);
+        const elapsed = performance.now() - rec.startTime;
+        if (moveDist < 12 && elapsed < 320) {
+          this.callbacks.onViewportTap(e.clientX, e.clientY);
+        }
       }
     };
 
@@ -418,6 +496,19 @@ export class InputAndUI {
         this.callbacks.onQualityChange(q);
       });
     }
+
+    this.musicToggle.addEventListener('change', () => {
+      this.settings.musicEnabled = this.musicToggle.checked;
+      this.callbacks.onMusicToggle(this.settings.musicEnabled);
+    });
+
+    this.musicVolumeSlider.addEventListener('input', () => {
+      const pct = Math.max(0, Math.min(100, parseInt(this.musicVolumeSlider.value, 10) || 0));
+      const vol = pct / 100;
+      this.settings.musicVolume = vol;
+      this.musicVolumeLabel.textContent = `${pct}%`;
+      this.callbacks.onMusicVolumeChange(vol);
+    });
 
     this.audioToggle.addEventListener('change', () => {
       this.settings.soundEnabled = this.audioToggle.checked;

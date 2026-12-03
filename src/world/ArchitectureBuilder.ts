@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import type { InteractiveSeat } from '../types';
 import { AssetManager } from '../assets/AssetManager';
 import { getTownProfileY } from './TerrainElevation';
 
@@ -48,6 +49,8 @@ export class ArchitectureBuilder {
 
   // Patio table anchor points where loaded GLB props (flowers, coffee mugs) will be placed
   public readonly patioTableTops: THREE.Vector3[] = [];
+  // Interactive cafe patio chairs registered for Sit & Rest interaction
+  public readonly patioSeats: InteractiveSeat[] = [];
 
   constructor(assets: AssetManager, visualRoot: THREE.Group, collisionRoot: THREE.Group) {
     this.assets = assets;
@@ -874,12 +877,14 @@ export class ArchitectureBuilder {
     canopy.receiveShadow = true;
     parent.add(canopy);
 
-    // Two café chairs flanking table
+    // Two realistic café bistro chairs flanking the table (interactive seats!)
+    parent.updateMatrixWorld(true);
     for (const side of [-1, 1]) {
-      const cx = tx + side * 0.72;
+      const cx = tx + side * 0.76;
+      // Varnished wooden chair seat
       parent.add(
         this.makeMesh(
-          new THREE.BoxGeometry(0.42, 0.04, 0.42),
+          new THREE.BoxGeometry(0.44, 0.045, 0.44),
           this.assets.materials.darkWood,
           cx,
           0.45,
@@ -887,29 +892,56 @@ export class ArchitectureBuilder {
           false
         )
       );
-      parent.add(
-        this.makeMesh(
-          new THREE.BoxGeometry(0.4, 0.45, 0.04),
-          this.assets.materials.darkMetal,
-          cx + side * 0.18,
-          0.68,
-          tz,
-          false
-        )
+      // Angled slatted metal/wood backrest on outer edge facing the table
+      const backMesh = this.makeMesh(
+        new THREE.BoxGeometry(0.04, 0.44, 0.42),
+        this.assets.materials.darkMetal,
+        cx + side * 0.21,
+        0.69,
+        tz,
+        false
       );
-      parent.add(
-        this.makeMesh(
-          new THREE.BoxGeometry(0.05, 0.45, 0.38),
-          this.assets.materials.darkMetal,
-          cx,
-          0.225,
-          tz,
-          false
-        )
+      backMesh.rotation.z = -side * 0.1;
+      parent.add(backMesh);
+
+      // 4 slim dark-metal legs
+      for (const lx of [-0.17, 0.17]) {
+        for (const lz of [-0.17, 0.17]) {
+          parent.add(
+            this.makeMesh(
+              new THREE.BoxGeometry(0.035, 0.44, 0.035),
+              this.assets.materials.darkMetal,
+              cx + lx,
+              0.22,
+              tz + lz,
+              false
+            )
+          );
+        }
+      }
+
+      // Compute world-space seat & safe stand-up coordinates for interactive sitting
+      const seatWorld = new THREE.Vector3(cx, 0.46, tz).applyMatrix4(parent.matrixWorld);
+      // Safe clear stand-up spot just outside the patio pair toward the street (+Z local)
+      const standWorld = new THREE.Vector3(cx + side * 0.28, 0.0, tz + 0.88).applyMatrix4(
+        parent.matrixWorld
       );
+      // Local facing direction looks inward toward the bistro table (-side along local X)
+      const localFacingYaw = side > 0 ? -Math.PI * 0.5 : Math.PI * 0.5;
+      const worldFacingYaw = parent.rotation.y + localFacingYaw;
+
+      this.patioSeats.push({
+        id: `cafe-chair-${this.patioSeats.length}`,
+        label: 'Sit at Café',
+        seatPos: seatWorld,
+        standPos: standWorld,
+        facingYaw: worldFacingYaw,
+        seatHeight: 0.46,
+        kind: 'chair',
+      });
     }
 
-    this.addLocalCollider(colGroup, 1.6, 1.2, 1.1, tx, 0.6, tz);
+    this.addLocalCollider(colGroup, 1.35, 1.2, 0.95, tx, 0.6, tz);
   }
 
   private buildYardPerimeter(

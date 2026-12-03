@@ -47,11 +47,17 @@ class CoastalWorldApp {
     timeOfDay: 16.75,
     cycleSpeed: 1.0,
     quality: detectDefaultQuality(),
+    musicEnabled: true,
+    musicVolume: 0.55,
     soundEnabled: true,
     soundVolume: 0.85,
   };
 
   private readonly clock = new THREE.Clock();
+  private readonly tmpCamFwd = new THREE.Vector3();
+  private readonly tmpRaycaster = new THREE.Raycaster();
+  private readonly tmpNdc = new THREE.Vector2();
+  private readonly tmpSeatSphere = new THREE.Sphere(new THREE.Vector3(), 1.05);
 
   constructor() {
     this.container = document.getElementById('app') as HTMLElement;
@@ -82,13 +88,18 @@ class CoastalWorldApp {
 
     this.environment = new CoastalEnvironment(this.scene, this.assets);
 
-    // 4. Ambient Web Audio API Soundscape & Dynamic Weather + 24h Day/Night System
-    this.audio = new AmbientAudio(this.settings.soundVolume, this.settings.soundEnabled);
+    // 4. Spatial Ambient Web Audio + Uploaded MP3 Soundtrack + Dynamic Weather & Day/Night
+    this.audio = new AmbientAudio(
+      this.settings.soundVolume,
+      this.settings.soundEnabled,
+      this.settings.musicVolume,
+      this.settings.musicEnabled
+    );
     this.weather = new WeatherDayNightSystem(this.scene, this.assets, (distNorm) => {
       this.audio.triggerThunder(distNorm);
     });
 
-    // 5. Player Avatar & Zero-GC Octree/Capsule Controller with Surface-Aware Footsteps
+    // 5. Player Avatar & Zero-GC Octree/Capsule Controller with Surface-Aware Footsteps & Sitting
     this.avatar = new PlayerAvatar(this.scene, this.assets, 0);
     this.player = new PlayerController(
       this.camera,
@@ -102,7 +113,7 @@ class CoastalWorldApp {
     // 6. Apply initial mobile-optimized Quality Preset (Medium on touch, High on desktop)
     this.applyQualityPreset(this.settings.quality);
 
-    // 7. Minimalist Glassmorphic UI (Bottom-Left Analog Joystick + Top-Right Settings Gear)
+    // 7. Minimalist Glassmorphic UI (Bottom-Left Joystick + Top-Right Settings Gear + Contextual Sit Pill)
     this.ui = new InputAndUI(this.container, this.settings, {
       onLookDelta: (dx, dy) => this.player.applyLookDelta(dx, dy),
       onZoomDelta: (delta) => this.player.applyZoomDelta(delta),
@@ -122,11 +133,23 @@ class CoastalWorldApp {
       onQualityChange: (quality) => {
         this.applyQualityPreset(quality);
       },
+      onMusicToggle: (enabled) => {
+        this.audio.setMusicEnabled(enabled);
+      },
+      onMusicVolumeChange: (volume) => {
+        this.audio.setMusicVolume(volume);
+      },
       onSoundToggle: (enabled) => {
         this.audio.setEnabled(enabled);
       },
       onVolumeChange: (volume) => {
         this.audio.setVolume(volume);
+      },
+      onSitActionClick: () => {
+        this.handleSitOrStandToggle();
+      },
+      onViewportTap: (clientX, clientY) => {
+        this.handleDirectBenchTap(clientX, clientY);
       },
       onFirstInteraction: () => {
         this.audio.unlockAndStart();
@@ -257,6 +280,54 @@ class CoastalWorldApp {
     }
   }
 
+  private handleSitOrStandToggle(): void {
+    if (this.player.isSeated()) {
+      this.player.standUp();
+      return;
+    }
+    const nearSeat = this.player.findNearestSeat(this.environment.interactiveSeats, 2.2);
+    if (nearSeat) {
+      this.player.sitOnSeat(nearSeat);
+    }
+  }
+
+  private handleDirectBenchTap(clientX: number, clientY: number): void {
+    if (this.player.isSeated()) return;
+    const rect = this.renderer.domElement.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+
+    this.tmpNdc.set(
+      ((clientX - rect.left) / rect.width) * 2 - 1,
+      -((clientY - rect.top) / rect.height) * 2 + 1
+    );
+    this.tmpRaycaster.setFromCamera(this.tmpNdc, this.camera);
+
+    const px = this.player.footPosition.x;
+    const pz = this.player.footPosition.z;
+    let bestSeat = null;
+    let bestRayDist = Infinity;
+
+    for (let i = 0; i < this.environment.interactiveSeats.length; i++) {
+      const seat = this.environment.interactiveSeats[i];
+      const playerDist = Math.hypot(seat.seatPos.x - px, seat.seatPos.z - pz);
+      if (playerDist > 3.2) continue;
+
+      this.tmpSeatSphere.center.copy(seat.seatPos);
+      this.tmpSeatSphere.radius = seat.kind === 'bench' ? 1.1 : 0.65;
+      if (this.tmpRaycaster.ray.intersectsSphere(this.tmpSeatSphere)) {
+        const dCam = this.camera.position.distanceTo(seat.seatPos);
+        if (dCam < bestRayDist) {
+          bestRayDist = dCam;
+          bestSeat = seat;
+        }
+      }
+    }
+
+    if (bestSeat) {
+      this.player.sitOnSeat(bestSeat);
+    }
+  }
+
   public setLoopActive(active: boolean): void {
     if (active) {
       this.clock.getDelta();
@@ -274,6 +345,13 @@ class CoastalWorldApp {
     }
 
     this.player.update(dt, this.ui.movementState);
+
+    // Contextual Sit & Rest / Stand Up prompt (strictly hidden unless within 2.2m of bench/seat or seated)
+    const isSeated = this.player.isSeated();
+    const nearSeat = isSeated
+      ? this.player.getActiveSeat()
+      : this.player.findNearestSeat(this.environment.interactiveSeats, 2.2);
+    this.ui.setSitPrompt(Boolean(nearSeat || isSeated), isSeated, nearSeat?.label);
 
     this.weather.update(
       dt,
@@ -297,13 +375,23 @@ class CoastalWorldApp {
       this.weather.fogDensity
     );
 
+    // True 3D directional spatial audio & localized crosswalk/garden acoustics (Zero-GC!)
+    this.camera.getWorldDirection(this.tmpCamFwd);
+    const cwQuery = this.environment.trafficSignals.queryNearestCrosswalkPole(
+      this.player.footPosition.x,
+      this.player.footPosition.z
+    );
     this.audio.update(
       dt,
       this.player.footPosition.x,
       this.player.footPosition.z,
+      this.tmpCamFwd.x,
+      this.tmpCamFwd.z,
       this.weather.nightFactor,
       this.weather.windStrength,
-      this.weather.rainIntensity
+      this.weather.rainIntensity,
+      this.environment.treePositions,
+      cwQuery
     );
 
     if (renderFrame) {
@@ -321,6 +409,31 @@ class CoastalWorldApp {
 
   public setPlayerPoseForTest(x: number, z: number, lookYaw?: number, lookPitch?: number): void {
     this.player.setPoseForTest(x, z, lookYaw, lookPitch);
+  }
+
+  public setTrafficCycleTimeForTest(sec: number): void {
+    this.environment.trafficSignals.setCycleTimeForTest(sec, this.weather.nightFactor);
+  }
+
+  public getTrafficDebugState() {
+    return this.environment.trafficSignals.getDebugState();
+  }
+
+  public getSeatDebugState(): {
+    seated: boolean;
+    activeSeatId: string | null;
+    nearestSeatId: string | null;
+    totalSeats: number;
+    eyeY: number;
+  } {
+    const near = this.player.findNearestSeat(this.environment.interactiveSeats, 2.2);
+    return {
+      seated: this.player.isSeated(),
+      activeSeatId: this.player.getActiveSeat()?.id ?? null,
+      nearestSeatId: near?.id ?? null,
+      totalSeats: this.environment.interactiveSeats.length,
+      eyeY: Number(this.camera.position.y.toFixed(2)),
+    };
   }
 
   public getPlayerPosition(): { x: number; y: number; z: number } {

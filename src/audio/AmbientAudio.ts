@@ -1,30 +1,59 @@
 import type { SurfaceType } from '../types';
-import { WATERLINE_Z } from '../world/TerrainElevation';
+import { PIER_SPEC } from '../world/TerrainElevation';
+import type { CrosswalkAudioQuery } from '../world/TrafficSignalSystem';
 
 export interface AudioDebugState {
   state: string;
   enabled: boolean;
   volume: number;
+  musicEnabled: boolean;
+  musicVolume: number;
+  musicLoaded: boolean;
+  musicPlaying: boolean;
+  musicUsingFallback: boolean;
   initialized: boolean;
   footstepsPlayed: number;
   lastSurface: SurfaceType | null;
+  oceanDistMeters: number;
   oceanGain: number;
   foamGain: number;
+  oceanPan: number;
+  oceanLowpassHz: number;
+  gardenZoneFactor: number;
+  crosswalkDistMeters: number;
+  crosswalkTickGain: number;
   windGain: number;
   rainGain: number;
 }
+
+// Ocean acoustic shoreline reference (wet-sand breaking waves line; pier extends beyond into 0m zone!)
+const OCEAN_SHORE_EDGE_Z = 52.0;
+const OCEAN_FULL_DIST = 15.0; // 0m–15m: full ocean waves + foam + seagulls
+const OCEAN_MUFFLE_END = 55.0; // 15m–55m: smooth distance falloff + progressive building low-pass muffling
+const OCEAN_SILENT_DIST = 62.0; // >= 62m (Town Main Street & Residential Neighbourhood): strictly 0.0 silent!
 
 export class AmbientAudio {
   private ctx: AudioContext | null = null;
   private masterGain: GainNode | null = null;
   private limiter: DynamicsCompressorNode | null = null;
 
+  // Spatial Ocean Bus (Swell + Surf Foam -> Progressive Building Lowpass -> Directional StereoPanner)
   private oceanSwellGain: GainNode | null = null;
   private oceanFoamGain: GainNode | null = null;
+  private oceanMuffleFilter: BiquadFilterNode | null = null;
+  private oceanPanner: StereoPannerNode | null = null;
+
   private windGain: GainNode | null = null;
   private windFilter: BiquadFilterNode | null = null;
+  private leafRustleGain: GainNode | null = null;
   private rainMidGain: GainNode | null = null;
   private rainHighGain: GainNode | null = null;
+
+  // Uploaded MP3 Soundtrack Player (+ warm dreamy synth pad fallback if MP3 unavailable)
+  private musicEl: HTMLAudioElement | null = null;
+  private musicLoaded = false;
+  private musicError = false;
+  private musicFallbackGain: GainNode | null = null;
 
   private pinkNoiseBuffer: AudioBuffer | null = null;
   private whiteNoiseBuffer: AudioBuffer | null = null;
@@ -32,28 +61,46 @@ export class AmbientAudio {
 
   private enabled = true;
   private masterVolume = 0.85;
+  private musicEnabled = true;
+  private musicVolume = 0.55;
   private initialized = false;
 
-  // Ambient wildlife synthesis timers (zero per-frame heap allocations!)
+  // Ambient wildlife & crosswalk pulse timers (zero per-frame allocations!)
   private seagullTimer = 5.5;
-  private songbirdTimer = 4.2;
-  private cricketTimer = 1.8;
+  private songbirdTimer = 3.8;
+  private cricketTimer = 1.6;
+  private crosswalkTimer = 0.5;
   private stepParity = 0;
 
-  // Verification / debug counters
+  // Verification / debug snapshots
   private footstepsPlayed = 0;
   private lastSurface: SurfaceType | null = null;
+  private lastOceanDist = 55;
   private lastOceanTarget = 0;
   private lastFoamTarget = 0;
+  private lastOceanPan = 0;
+  private lastOceanCutoff = 5200;
+  private lastGardenFactor = 0;
+  private lastCrosswalkDist = 999;
+  private lastCrosswalkGain = 0;
   private lastWindTarget = 0;
   private lastRainTarget = 0;
 
   private readonly boundUnlockHandler: () => void;
   private readonly boundVisibilityHandler: () => void;
 
-  constructor(initialVolume = 0.85, initialEnabled = true) {
+  constructor(
+    initialVolume = 0.85,
+    initialEnabled = true,
+    initialMusicVolume = 0.55,
+    initialMusicEnabled = true
+  ) {
     this.masterVolume = Math.max(0, Math.min(1, initialVolume));
     this.enabled = initialEnabled;
+    this.musicVolume = Math.max(0, Math.min(1, initialMusicVolume));
+    this.musicEnabled = initialMusicEnabled;
+
+    this.initSoundtrackElement();
 
     this.boundUnlockHandler = () => {
       this.unlockAndStart();
@@ -64,7 +111,7 @@ export class AmbientAudio {
 
     // Guaranteed Android Chrome & iOS Safari audio unlock:
     // Listen in capture phase on non-preventDefault gesture completion events
-    // (pointerup / touchend / click / keydown) so joystick preventDefault never blocks Web Audio!
+    // (pointerup / touchend / click / keydown) so joystick preventDefault never blocks playback!
     const opts: AddEventListenerOptions = { capture: true, passive: true };
     window.addEventListener('pointerup', this.boundUnlockHandler, opts);
     window.addEventListener('touchend', this.boundUnlockHandler, opts);
@@ -78,49 +125,57 @@ export class AmbientAudio {
     if (enabled) {
       this.unlockAndStart();
     }
-    if (!this.ctx || !this.masterGain) return;
-    const now = this.ctx.currentTime;
-    this.masterGain.gain.setTargetAtTime(enabled ? this.masterVolume : 0.0, now, 0.14);
+    this.syncMasterGain();
   }
 
   public setVolume(volume: number): void {
     this.masterVolume = Math.max(0, Math.min(1, volume));
-    if (!this.ctx || !this.masterGain) return;
-    const now = this.ctx.currentTime;
-    this.masterGain.gain.setTargetAtTime(
-      this.enabled ? this.masterVolume : 0.0,
-      now,
-      0.08
-    );
+    this.syncMasterGain();
+  }
+
+  public setMusicEnabled(enabled: boolean): void {
+    this.musicEnabled = enabled;
+    if (enabled) {
+      this.unlockAndStart();
+    }
+    this.syncMusicPlayback();
+  }
+
+  public setMusicVolume(volume: number): void {
+    this.musicVolume = Math.max(0, Math.min(1, volume));
+    this.syncMusicPlayback();
   }
 
   public unlockAndStart(): void {
     if (!this.initialized) {
       this.initGraph();
     }
-    if (!this.ctx) return;
-
-    if (this.ctx.state !== 'running') {
-      // Play 1-sample silent buffer to wake Android Chrome / iOS hardware audio pipeline
-      if (this.silentUnlockBuffer) {
-        try {
-          const silentSrc = this.ctx.createBufferSource();
-          silentSrc.buffer = this.silentUnlockBuffer;
-          silentSrc.connect(this.ctx.destination);
-          silentSrc.start(0);
-        } catch {
-          // Ignore transient decode/start errors
+    if (this.ctx) {
+      if (this.ctx.state !== 'running') {
+        if (this.silentUnlockBuffer) {
+          try {
+            const silentSrc = this.ctx.createBufferSource();
+            silentSrc.buffer = this.silentUnlockBuffer;
+            silentSrc.connect(this.ctx.destination);
+            silentSrc.start(0);
+          } catch {
+            // Ignore transient decode/start errors
+          }
         }
+        this.ctx
+          .resume()
+          .then(() => {
+            this.syncMasterGain();
+            this.syncMusicPlayback();
+          })
+          .catch(() => {});
+      } else {
+        this.syncMasterGain();
       }
-      this.ctx
-        .resume()
-        .then(() => {
-          this.syncMasterGain();
-        })
-        .catch(() => {});
-    } else {
-      this.syncMasterGain();
     }
+
+    // Unlock HTML5 MP3 soundtrack playback on the same trusted user gesture
+    this.syncMusicPlayback();
   }
 
   public getDebugState(): AudioDebugState {
@@ -128,11 +183,22 @@ export class AmbientAudio {
       state: this.ctx ? this.ctx.state : 'uninitialized',
       enabled: this.enabled,
       volume: Number(this.masterVolume.toFixed(2)),
+      musicEnabled: this.musicEnabled,
+      musicVolume: Number(this.musicVolume.toFixed(2)),
+      musicLoaded: this.musicLoaded,
+      musicPlaying: Boolean(this.musicEl && !this.musicEl.paused && !this.musicError),
+      musicUsingFallback: this.musicError,
       initialized: this.initialized,
       footstepsPlayed: this.footstepsPlayed,
       lastSurface: this.lastSurface,
-      oceanGain: Number(this.lastOceanTarget.toFixed(3)),
-      foamGain: Number(this.lastFoamTarget.toFixed(3)),
+      oceanDistMeters: Number(this.lastOceanDist.toFixed(1)),
+      oceanGain: Number(this.lastOceanTarget.toFixed(4)),
+      foamGain: Number(this.lastFoamTarget.toFixed(4)),
+      oceanPan: Number(this.lastOceanPan.toFixed(3)),
+      oceanLowpassHz: Math.round(this.lastOceanCutoff),
+      gardenZoneFactor: Number(this.lastGardenFactor.toFixed(3)),
+      crosswalkDistMeters: Number(this.lastCrosswalkDist.toFixed(2)),
+      crosswalkTickGain: Number(this.lastCrosswalkGain.toFixed(4)),
       windGain: Number(this.lastWindTarget.toFixed(3)),
       rainGain: Number(this.lastRainTarget.toFixed(3)),
     };
@@ -142,74 +208,179 @@ export class AmbientAudio {
     dt: number,
     playerX: number,
     playerZ: number,
+    camFwdX: number,
+    camFwdZ: number,
     nightFactor: number,
     windStrength: number,
-    rainIntensity: number
+    rainIntensity: number,
+    treePositions: Array<{ x: number; z: number }>,
+    crosswalkQuery: CrosswalkAudioQuery
   ): void {
-    if (!this.ctx || !this.initialized || !this.enabled) return;
-    if (this.ctx.state !== 'running') return;
+    // Compute spatial acoustic telemetry every tick so distances & panning stay exact even before unlock
+    const onPierOverWater =
+      playerZ >= 39.0 && Math.abs(playerX - PIER_SPEC.centerX) <= PIER_SPEC.width * 0.5 + 1.5;
+    const distToSea = onPierOverWater ? 0.0 : Math.max(0.0, OCEAN_SHORE_EDGE_Z - playerZ);
+    this.lastOceanDist = distToSea;
+
+    // 1. Sea & Waves Distance Falloff (0–15m = 1.0, 15–55m = smooth falloff + lowpass, >= 62m = strictly 0.0!)
+    let shoreAtten = 0.0;
+    let muffleHz = 420;
+    if (distToSea <= OCEAN_FULL_DIST) {
+      shoreAtten = 1.0;
+      muffleHz = 5200;
+    } else if (distToSea < OCEAN_SILENT_DIST) {
+      if (distToSea <= OCEAN_MUFFLE_END) {
+        const t = (distToSea - OCEAN_FULL_DIST) / (OCEAN_MUFFLE_END - OCEAN_FULL_DIST);
+        const smooth = t * t * (3 - 2 * t);
+        shoreAtten = 1.0 - smooth * 0.88; // 1.0 -> 0.12 across boardwalk & waterfront street
+        muffleHz = 5200 * Math.pow(480 / 5200, smooth); // Progressive building high-frequency muffling
+      } else {
+        const tailT = (distToSea - OCEAN_MUFFLE_END) / (OCEAN_SILENT_DIST - OCEAN_MUFFLE_END);
+        const tailSmooth = tailT * tailT * (3 - 2 * tailT);
+        shoreAtten = 0.12 * (1.0 - tailSmooth); // Clean taper to exact 0.0 by 62m!
+        muffleHz = 480 - tailSmooth * 120;
+      }
+    } else {
+      shoreAtten = 0.0;
+      muffleHz = 360;
+    }
+
+    // 2. Directional Stereo Panning of Ocean relative to Camera Heading
+    // Camera horizontal forward = (fx, fz); right vector = (-fz, fx) in Three.js Y-up coords
+    const fwdLen = Math.hypot(camFwdX, camFwdZ) || 1.0;
+    const fx = camFwdX / fwdLen;
+    const fz = camFwdZ / fwdLen;
+    const rightX = -fz;
+    const rightZ = fx;
+    // Direction vector to nearest ocean shoreline is world +Z (0, 1)
+    // dot(toSea, right) = rightZ = fx!
+    // Facing East (+X): fx = +1 -> sea (South/+Z) is on RIGHT (+pan)
+    // Facing West (-X): fx = -1 -> sea (South/+Z) is on LEFT (-pan)
+    const panWeight = Math.min(1.0, 0.35 + distToSea / 10.0);
+    const oceanPan = Math.max(-0.88, Math.min(0.88, rightZ * 0.86 * panWeight));
+    this.lastOceanPan = oceanPan;
+    this.lastOceanCutoff = muffleHz;
+
+    // 3. Localized Garden / Neighbourhood Trees Zone Factor (fades to 0 on beach & paved main intersections)
+    let nearestTreeDistSq = 9999;
+    for (let i = 0; i < treePositions.length; i++) {
+      const tp = treePositions[i];
+      const dx = tp.x - playerX;
+      const dz = tp.z - playerZ;
+      const dSq = dx * dx + dz * dz;
+      if (dSq < nearestTreeDistSq) nearestTreeDistSq = dSq;
+    }
+    const nearestTreeDist = Math.sqrt(nearestTreeDistSq);
+    const treeProximity = Math.max(0, 1.0 - nearestTreeDist / 20.0);
+    const residentialLawnBoost = playerZ < -32.0 ? Math.min(1, (-32.0 - playerZ) / 22.0) * 0.7 : 0;
+    let gardenFactor = Math.min(1.0, Math.max(treeProximity, residentialLawnBoost));
+    // Fade out on sandy beach (z > 35) and directly on paved Main Street intersections
+    if (playerZ > 32.0) {
+      gardenFactor *= Math.max(0, 1.0 - (playerZ - 32.0) / 8.0);
+    }
+    const distInterCenter = Math.hypot(playerX, playerZ + 15.0);
+    const distInterW = Math.hypot(playerX + 52.0, playerZ + 15.0);
+    const distInterE = Math.hypot(playerX - 52.0, playerZ + 15.0);
+    const minInterDist = Math.min(distInterCenter, distInterW, distInterE);
+    if (minInterDist < 12.0) {
+      gardenFactor *= Math.max(0, (minInterDist - 6.0) / 6.0);
+    }
+    this.lastGardenFactor = gardenFactor;
+
+    // 4. Localized Crosswalk Acoustic Tick/Pulse (strictly within 10m of crosswalk poles, 0 beyond 10m!)
+    const cwDist = crosswalkQuery.dist;
+    this.lastCrosswalkDist = cwDist;
+    const cwAtten = cwDist < 10.0 ? Math.pow(1.0 - cwDist / 10.0, 1.8) : 0.0;
+    this.lastCrosswalkGain = cwAtten;
+
+    if (!this.ctx || !this.initialized || !this.enabled || this.ctx.state !== 'running') {
+      // Still expose exact acoustic curve numbers for deterministic telemetry
+      this.lastOceanTarget = shoreAtten > 0 ? shoreAtten * 0.45 : 0;
+      this.lastFoamTarget = shoreAtten > 0 ? shoreAtten * 0.24 : 0;
+      return;
+    }
 
     const now = this.ctx.currentTime;
 
-    // 1. Spatial Ocean Waves & Shoreline Surf Wash (tuned for phone speakers 200Hz–2200Hz)
-    const distToShore = Math.max(0, WATERLINE_Z - playerZ);
-    const shoreProximity = Math.max(0.18, 1.0 - Math.min(1, distToShore / 118.0));
+    // Apply Ocean Swell + Surf Foam + Building Lowpass + Directional Stereo Pan
     const wavePhase = now * 0.72;
     const swellWave = 0.68 + Math.sin(wavePhase) * 0.24 + Math.sin(now * 1.18 + 0.6) * 0.1;
-    // Foam wash peaks ~1.1s after the swell crest as water rushes up the beach/seawall
     const foamCycle = Math.max(0, Math.sin(wavePhase - 0.85));
     const foamWave = 0.35 + foamCycle * foamCycle * 0.72;
+    const nightCalm = 1.0 - nightFactor * 0.14;
 
-    const nightCalm = 1.0 - nightFactor * 0.16;
-    const targetSwell = shoreProximity * swellWave * (0.42 + windStrength * 0.2) * nightCalm;
-    const targetFoam = shoreProximity * foamWave * (0.24 + windStrength * 0.16) * nightCalm;
+    const targetSwell =
+      shoreAtten <= 0.0001
+        ? 0.0
+        : shoreAtten * swellWave * (0.46 + windStrength * 0.2) * nightCalm;
+    const targetFoam =
+      shoreAtten <= 0.0001
+        ? 0.0
+        : shoreAtten * shoreAtten * foamWave * (0.28 + windStrength * 0.16) * nightCalm;
 
     this.lastOceanTarget = targetSwell;
     this.lastFoamTarget = targetFoam;
-    this.oceanSwellGain?.gain.setTargetAtTime(targetSwell, now, 0.22);
-    this.oceanFoamGain?.gain.setTargetAtTime(targetFoam, now, 0.22);
+    this.oceanSwellGain?.gain.setTargetAtTime(targetSwell, now, 0.16);
+    this.oceanFoamGain?.gain.setTargetAtTime(targetFoam, now, 0.16);
+    this.oceanMuffleFilter?.frequency.setTargetAtTime(muffleHz, now, 0.18);
+    this.oceanPanner?.pan.setTargetAtTime(oceanPan, now, 0.08);
 
-    // 2. Audible Coastal Breeze & Storm Gusts (480Hz–1050Hz)
+    // Coastal Breeze / Wind + Localized Rustling Leaves near trees/gardens
     const windGust = 0.78 + Math.sin(now * 0.41) * 0.16 + Math.sin(now * 0.93) * 0.08;
-    const targetWind = (0.09 + windStrength * 0.32) * windGust;
+    const targetWind = (0.06 + windStrength * 0.28) * windGust;
     this.lastWindTarget = targetWind;
     this.windGain?.gain.setTargetAtTime(targetWind, now, 0.25);
     this.windFilter?.frequency.setTargetAtTime(480 + windStrength * 580, now, 0.28);
 
-    // 3. Multi-Layer Rain Patter (mid body + crisp droplet shimmer)
+    const targetLeafRustle = gardenFactor * (0.045 + windStrength * 0.14) * windGust;
+    this.leafRustleGain?.gain.setTargetAtTime(targetLeafRustle, now, 0.25);
+
+    // Multi-Layer Rain Patter
     const targetRainMid = rainIntensity * 0.42;
     const targetRainHigh = rainIntensity * 0.26;
     this.lastRainTarget = targetRainMid;
     this.rainMidGain?.gain.setTargetAtTime(targetRainMid, now, 0.22);
     this.rainHighGain?.gain.setTargetAtTime(targetRainHigh, now, 0.22);
 
-    // 4. Daytime Coastal Seagulls near the Sea (z > 4, calm/cloudy weather)
-    if (nightFactor < 0.35 && rainIntensity < 0.45 && playerZ > 4.0) {
+    // Occasional Coastal Seagulls — ONLY near sea/boardwalk (strictly 0 inland beyond 62m!)
+    if (shoreAtten > 0.18 && nightFactor < 0.35 && rainIntensity < 0.45) {
       this.seagullTimer -= dt;
       if (this.seagullTimer <= 0) {
-        this.seagullTimer = 10.5 + Math.random() * 11.5;
-        const pan = Math.max(-0.75, Math.min(0.75, (Math.random() - 0.5) * 1.4 - playerX * 0.004));
-        this.playSeagullCall(pan, shoreProximity);
+        this.seagullTimer = 11.0 + Math.random() * 11.0;
+        const gullPan = Math.max(-0.85, Math.min(0.85, oceanPan + (Math.random() - 0.5) * 0.45));
+        this.playSeagullCall(gullPan, shoreAtten);
       }
     }
 
-    // 5. Daytime Songbirds near Town & Neighbourhood Trees (z < 28, dry weather)
-    if (nightFactor < 0.35 && rainIntensity < 0.35 && playerZ < 28.0) {
+    // Localized Daytime Songbirds strictly near gardens, lawns & trees
+    if (gardenFactor > 0.15 && nightFactor < 0.35 && rainIntensity < 0.35) {
       this.songbirdTimer -= dt;
       if (this.songbirdTimer <= 0) {
-        this.songbirdTimer = 7.5 + Math.random() * 9.5;
-        const inlandWeight = Math.min(1, Math.max(0.25, (28.0 - playerZ) / 48.0));
-        this.playSongbirdChirp((Math.random() - 0.5) * 1.2, inlandWeight);
+        this.songbirdTimer = 6.5 + Math.random() * 8.5;
+        this.playSongbirdChirp((Math.random() - 0.5) * 1.25, gardenFactor);
       }
     }
 
-    // 6. Nighttime Peaceful Crickets near Lawns, Trees & Houses (z < 38, dry night)
-    if (nightFactor > 0.45 && rainIntensity < 0.3 && playerZ < 38.0) {
+    // Localized Nighttime Crickets strictly near gardens, lawns & trees
+    if (gardenFactor > 0.15 && nightFactor > 0.45 && rainIntensity < 0.3) {
       this.cricketTimer -= dt;
       if (this.cricketTimer <= 0) {
-        this.cricketTimer = 2.4 + Math.random() * 3.6;
-        const inlandWeight = Math.min(1, Math.max(0.28, (38.0 - playerZ) / 52.0));
-        this.playNightCricket((Math.random() - 0.5) * 1.35, nightFactor * inlandWeight);
+        this.cricketTimer = 2.2 + Math.random() * 3.4;
+        this.playNightCricket((Math.random() - 0.5) * 1.35, nightFactor * gardenFactor);
+      }
+    }
+
+    // Localized Pedestrian Crosswalk Acoustic Locator Tick / Walk Pulse (strictly within 10m!)
+    if (cwAtten > 0.004) {
+      this.crosswalkTimer -= dt;
+      if (this.crosswalkTimer <= 0) {
+        // Faster gentle piezo pulse when Green Walking Man is active, calm 1 Hz locator tick otherwise
+        this.crosswalkTimer = crosswalkQuery.walkActive ? 0.24 : 1.05;
+        const toPoleX = crosswalkQuery.poleX - playerX;
+        const toPoleZ = crosswalkQuery.poleZ - playerZ;
+        const poleLen = Math.hypot(toPoleX, toPoleZ) || 1.0;
+        const polePan = ((toPoleX / poleLen) * rightX + (toPoleZ / poleLen) * rightZ) * 0.85;
+        this.playCrosswalkPulse(polePan, cwAtten, crosswalkQuery.walkActive);
       }
     }
   }
@@ -228,7 +399,6 @@ export class AmbientAudio {
     const velGain = isRunning ? 1.0 : 0.72;
 
     if (surface === 'wood') {
-      // Hollow wooden boardwalk/pier plank resonance + heel knock
       const osc = this.ctx.createOscillator();
       osc.type = 'triangle';
       osc.frequency.setValueAtTime(195 * pitchVar, now);
@@ -243,7 +413,6 @@ export class AmbientAudio {
       osc.start(now);
       osc.stop(now + 0.11);
 
-      // Crisp woody board knock (520Hz + 1300Hz)
       const noise = this.ctx.createBufferSource();
       noise.buffer = this.pinkNoiseBuffer;
       const bp = this.ctx.createBiquadFilter();
@@ -260,7 +429,6 @@ export class AmbientAudio {
       nEnv.connect(this.masterGain);
       noise.start(now, Math.random() * 2.5, 0.12);
     } else if (surface === 'pavement') {
-      // Crisp stone/concrete heel-toe tap
       const noise = this.ctx.createBufferSource();
       noise.buffer = this.whiteNoiseBuffer;
       const bp = this.ctx.createBiquadFilter();
@@ -277,7 +445,6 @@ export class AmbientAudio {
       nEnv.connect(this.masterGain);
       noise.start(now, Math.random() * 1.2, 0.09);
 
-      // Subtle low shoe-sole thump
       const thump = this.ctx.createOscillator();
       thump.type = 'sine';
       thump.frequency.setValueAtTime(240 * pitchVar, now);
@@ -291,7 +458,6 @@ export class AmbientAudio {
       thump.start(now);
       thump.stop(now + 0.06);
     } else if (surface === 'sand') {
-      // Soft granular beach sand crunch & slide
       const noise = this.ctx.createBufferSource();
       noise.buffer = this.whiteNoiseBuffer;
       const bp = this.ctx.createBiquadFilter();
@@ -309,7 +475,6 @@ export class AmbientAudio {
       nEnv.connect(this.masterGain);
       noise.start(now, Math.random() * 1.2, 0.16);
     } else {
-      // 'grass': soft natural lawn brush & earth step
       const noise = this.ctx.createBufferSource();
       noise.buffer = this.pinkNoiseBuffer;
       const bp = this.ctx.createBiquadFilter();
@@ -327,7 +492,6 @@ export class AmbientAudio {
       noise.start(now, Math.random() * 2.5, 0.14);
     }
 
-    // Subtle wet surface splash shimmer when raining or ground is wet
     if (wetness > 0.35) {
       const splash = this.ctx.createBufferSource();
       splash.buffer = this.whiteNoiseBuffer;
@@ -358,7 +522,6 @@ export class AmbientAudio {
     const startTime = this.ctx.currentTime + delaySec;
     const duration = 3.8;
 
-    // 1. Sharp sky crack (audible on phone speakers 820Hz -> 160Hz)
     const crackSrc = this.ctx.createBufferSource();
     crackSrc.buffer = this.pinkNoiseBuffer;
     crackSrc.loop = true;
@@ -381,7 +544,6 @@ export class AmbientAudio {
     crackSrc.start(startTime);
     crackSrc.stop(startTime + 1.45);
 
-    // 2. Deep rolling thunder body (360Hz -> 105Hz)
     const rollSrc = this.ctx.createBufferSource();
     rollSrc.buffer = this.pinkNoiseBuffer;
     rollSrc.loop = true;
@@ -405,6 +567,37 @@ export class AmbientAudio {
     rollEnv.connect(this.masterGain);
     rollSrc.start(startTime);
     rollSrc.stop(startTime + duration + 0.05);
+  }
+
+  private playCrosswalkPulse(pan: number, atten: number, walkActive: boolean): void {
+    if (!this.ctx || !this.masterGain) return;
+    const now = this.ctx.currentTime;
+
+    const panner = this.ctx.createStereoPanner ? this.ctx.createStereoPanner() : null;
+    if (panner) {
+      panner.pan.value = Math.max(-0.9, Math.min(0.9, pan));
+      panner.connect(this.masterGain);
+    }
+    const dest = panner ?? this.masterGain;
+
+    const osc = this.ctx.createOscillator();
+    osc.type = 'sine';
+    const baseFreq = walkActive ? 1480 : 880;
+    osc.frequency.setValueAtTime(baseFreq, now);
+    if (walkActive) {
+      osc.frequency.setValueAtTime(1180, now + 0.032);
+    }
+
+    const env = this.ctx.createGain();
+    const peak = (walkActive ? 0.055 : 0.032) * atten;
+    env.gain.setValueAtTime(0.0003, now);
+    env.gain.linearRampToValueAtTime(peak, now + 0.006);
+    env.gain.exponentialRampToValueAtTime(0.0003, now + (walkActive ? 0.07 : 0.045));
+
+    osc.connect(env);
+    env.connect(dest);
+    osc.start(now);
+    osc.stop(now + 0.08);
   }
 
   private playSeagullCall(pan: number, proximity: number): void {
@@ -477,7 +670,7 @@ export class AmbientAudio {
       osc.frequency.exponentialRampToValueAtTime(Math.max(2200, fEnd), t0 + dur);
 
       const env = this.ctx.createGain();
-      const peak = 0.042 * weight;
+      const peak = 0.045 * weight;
       env.gain.setValueAtTime(0.0005, t0);
       env.gain.linearRampToValueAtTime(peak, t0 + 0.015);
       env.gain.exponentialRampToValueAtTime(0.0005, t0 + dur);
@@ -503,7 +696,6 @@ export class AmbientAudio {
     }
     const dest = panner ?? this.masterGain;
 
-    // 3 short crisp pulses typical of peaceful coastal evening crickets
     for (let p = 0; p < 3; p++) {
       const t0 = now + p * 0.072;
       const osc = this.ctx.createOscillator();
@@ -511,7 +703,7 @@ export class AmbientAudio {
       osc.frequency.setValueAtTime(carrierFreq, t0);
 
       const env = this.ctx.createGain();
-      const peak = 0.032 * weight;
+      const peak = 0.034 * weight;
       env.gain.setValueAtTime(0.0004, t0);
       env.gain.linearRampToValueAtTime(peak, t0 + 0.012);
       env.gain.exponentialRampToValueAtTime(0.0004, t0 + 0.048);
@@ -523,17 +715,85 @@ export class AmbientAudio {
     }
   }
 
+  private initSoundtrackElement(): void {
+    try {
+      const el = new Audio('./assets/audio/soundtrack.mp3');
+      el.loop = true;
+      el.preload = 'auto';
+      el.volume = this.musicEnabled ? this.musicVolume * 0.48 : 0.0;
+      el.addEventListener('canplaythrough', () => {
+        this.musicLoaded = true;
+      });
+      el.addEventListener('loadeddata', () => {
+        this.musicLoaded = true;
+      });
+      el.addEventListener('error', () => {
+        this.musicError = true;
+        this.initFallbackMusicPad();
+      });
+      this.musicEl = el;
+    } catch {
+      this.musicError = true;
+    }
+  }
+
+  private syncMusicPlayback(): void {
+    const effectiveVol = this.musicEnabled ? Math.max(0, Math.min(1, this.musicVolume * 0.48)) : 0.0;
+
+    if (this.musicEl && !this.musicError) {
+      this.musicEl.volume = effectiveVol;
+      if (this.musicEnabled && !document.hidden) {
+        if (this.musicEl.paused) {
+          this.musicEl.play().catch(() => {});
+        }
+      } else if (!this.musicEl.paused) {
+        this.musicEl.pause();
+      }
+    }
+
+    if (this.musicFallbackGain && this.ctx) {
+      const target = this.musicError && this.musicEnabled ? this.musicVolume * 0.14 : 0.0;
+      this.musicFallbackGain.gain.setTargetAtTime(target, this.ctx.currentTime, 0.25);
+    }
+  }
+
+  private initFallbackMusicPad(): void {
+    if (!this.ctx || !this.limiter || this.musicFallbackGain) return;
+    // Warm slow-evolving dreamy synth pad fallback if MP3 ever fails to load
+    this.musicFallbackGain = this.ctx.createGain();
+    this.musicFallbackGain.gain.value = this.musicEnabled ? this.musicVolume * 0.14 : 0.0;
+
+    const lp = this.ctx.createBiquadFilter();
+    lp.type = 'lowpass';
+    lp.frequency.value = 520;
+    lp.connect(this.musicFallbackGain);
+    this.musicFallbackGain.connect(this.limiter);
+
+    for (const freq of [130.81, 196.0, 246.94, 293.66]) {
+      const osc = this.ctx.createOscillator();
+      osc.type = 'triangle';
+      osc.frequency.value = freq;
+      osc.connect(lp);
+      osc.start();
+    }
+  }
+
   private handleVisibilityChange(): void {
-    if (!this.ctx) return;
     if (document.hidden) {
-      if (this.ctx.state === 'running') {
+      if (this.ctx && this.ctx.state === 'running') {
         this.ctx.suspend().catch(() => {});
       }
-    } else if (this.enabled) {
-      this.ctx
-        .resume()
-        .then(() => this.syncMasterGain())
-        .catch(() => {});
+      if (this.musicEl && !this.musicEl.paused) {
+        this.musicEl.pause();
+      }
+    } else {
+      if (this.ctx && this.enabled) {
+        this.ctx
+          .resume()
+          .then(() => this.syncMasterGain())
+          .catch(() => {});
+      }
+      this.syncMusicPlayback();
     }
   }
 
@@ -558,6 +818,7 @@ export class AmbientAudio {
       this.ctx.onstatechange = () => {
         if (this.ctx?.state === 'running') {
           this.syncMasterGain();
+          this.syncMusicPlayback();
         }
       };
 
@@ -575,8 +836,6 @@ export class AmbientAudio {
       this.masterGain.connect(this.limiter);
 
       const sampleRate = this.ctx.sampleRate;
-
-      // 1-sample silent buffer used to reliably wake mobile audio hardware on touch/click
       this.silentUnlockBuffer = this.ctx.createBuffer(1, 1, sampleRate);
 
       // 4-second seamless pink noise buffer
@@ -596,7 +855,7 @@ export class AmbientAudio {
         b6 = white * 0.115926;
       }
 
-      // 2-second crisp white noise buffer (surf foam, rain droplets, sand/pavement steps)
+      // 2-second crisp white noise buffer
       const whiteLen = sampleRate * 2;
       this.whiteNoiseBuffer = this.ctx.createBuffer(1, whiteLen, sampleRate);
       const whiteOut = this.whiteNoiseBuffer.getChannelData(0);
@@ -604,7 +863,22 @@ export class AmbientAudio {
         whiteOut[i] = (Math.random() * 2 - 1) * 0.45;
       }
 
-      // 1a. Ocean Swell Channel (warm 320Hz band audible on mobile speakers)
+      // 1. Directional Spatial Ocean Bus: Swell + Surf Foam -> Progressive Lowpass -> StereoPanner
+      this.oceanMuffleFilter = this.ctx.createBiquadFilter();
+      this.oceanMuffleFilter.type = 'lowpass';
+      this.oceanMuffleFilter.frequency.value = 5200;
+      this.oceanMuffleFilter.Q.value = 0.7;
+
+      if (this.ctx.createStereoPanner) {
+        this.oceanPanner = this.ctx.createStereoPanner();
+        this.oceanPanner.pan.value = 0;
+        this.oceanMuffleFilter.connect(this.oceanPanner);
+        this.oceanPanner.connect(this.masterGain);
+      } else {
+        this.oceanMuffleFilter.connect(this.masterGain);
+      }
+
+      // 1a. Ocean Swell Channel (320Hz band)
       const swellSrc = this.ctx.createBufferSource();
       swellSrc.buffer = this.pinkNoiseBuffer;
       swellSrc.loop = true;
@@ -613,13 +887,13 @@ export class AmbientAudio {
       swellFilter.frequency.value = 320;
       swellFilter.Q.value = 0.72;
       this.oceanSwellGain = this.ctx.createGain();
-      this.oceanSwellGain.gain.value = 0.22;
+      this.oceanSwellGain.gain.value = 0.0;
       swellSrc.connect(swellFilter);
       swellFilter.connect(this.oceanSwellGain);
-      this.oceanSwellGain.connect(this.masterGain);
+      this.oceanSwellGain.connect(this.oceanMuffleFilter);
       swellSrc.start();
 
-      // 1b. Shoreline Surf Foam Wash Channel (bright 1350Hz surf rush)
+      // 1b. Shoreline Surf Foam Wash Channel (1350Hz surf rush)
       const foamSrc = this.ctx.createBufferSource();
       foamSrc.buffer = this.whiteNoiseBuffer;
       foamSrc.loop = true;
@@ -628,13 +902,13 @@ export class AmbientAudio {
       foamFilter.frequency.value = 1350;
       foamFilter.Q.value = 0.82;
       this.oceanFoamGain = this.ctx.createGain();
-      this.oceanFoamGain.gain.value = 0.12;
+      this.oceanFoamGain.gain.value = 0.0;
       foamSrc.connect(foamFilter);
       foamFilter.connect(this.oceanFoamGain);
-      this.oceanFoamGain.connect(this.masterGain);
+      this.oceanFoamGain.connect(this.oceanMuffleFilter);
       foamSrc.start();
 
-      // 2. Coastal Breeze / Wind Channel
+      // 2a. Coastal Breeze / Wind Channel
       const windSrc = this.ctx.createBufferSource();
       windSrc.buffer = this.pinkNoiseBuffer;
       windSrc.loop = true;
@@ -644,11 +918,27 @@ export class AmbientAudio {
       this.windFilter.frequency.value = 540;
       this.windFilter.Q.value = 1.4;
       this.windGain = this.ctx.createGain();
-      this.windGain.gain.value = 0.08;
+      this.windGain.gain.value = 0.05;
       windSrc.connect(this.windFilter);
       this.windFilter.connect(this.windGain);
       this.windGain.connect(this.masterGain);
       windSrc.start();
+
+      // 2b. Localized Rustling Leaves Channel (gardens & trees)
+      const leafSrc = this.ctx.createBufferSource();
+      leafSrc.buffer = this.whiteNoiseBuffer;
+      leafSrc.loop = true;
+      leafSrc.playbackRate.value = 0.75;
+      const leafFilter = this.ctx.createBiquadFilter();
+      leafFilter.type = 'bandpass';
+      leafFilter.frequency.value = 2600;
+      leafFilter.Q.value = 1.3;
+      this.leafRustleGain = this.ctx.createGain();
+      this.leafRustleGain.gain.value = 0.0;
+      leafSrc.connect(leafFilter);
+      leafFilter.connect(this.leafRustleGain);
+      this.leafRustleGain.connect(this.masterGain);
+      leafSrc.start();
 
       // 3a. Rain Mid-Body Channel (1350Hz)
       const rainMidSrc = this.ctx.createBufferSource();
@@ -680,6 +970,10 @@ export class AmbientAudio {
       rainHighFilter.connect(this.rainHighGain);
       this.rainHighGain.connect(this.masterGain);
       rainHighSrc.start();
+
+      if (this.musicError) {
+        this.initFallbackMusicPad();
+      }
 
       this.initialized = true;
     } catch {
