@@ -108,10 +108,12 @@ export function isSeawallOpening(x: number): boolean {
 }
 
 /**
- * Classifies ground material under (x, y, z) for surface-aware footsteps.
+ * Classifies ground material under (x, y, z) into 5 distinct surfaces for accurate footstep audio:
+ * 'wood' (boardwalk & pier), 'sand' (beach), 'asphalt' (town roads & crosswalks),
+ * 'concrete' (sidewalks, plaza, stone stairs, patios), and 'grass' (lawns & park turf).
  */
 export function getSurfaceType(x: number, y: number, z: number): SurfaceType {
-  // Wooden ocean pier deck
+  // 1. Wooden ocean pier deck
   if (
     z >= PIER_SPEC.zStart &&
     z <= PIER_SPEC.zEnd + 0.5 &&
@@ -121,32 +123,45 @@ export function getSurfaceType(x: number, y: number, z: number): SurfaceType {
     return 'wood';
   }
 
-  // Sandy shoreline south of seawall
+  // 2. Sandy shoreline south of seawall (except stone beach staircases -> 'concrete')
   if (z > SEAWALL_Z + 0.2 && y < 2.2) {
-    // Stone stairs down to the beach
     for (const st of BEACH_STAIRS) {
       if (Math.abs(x - st.centerX) <= st.width * 0.5 + 0.25 && z <= st.zEnd + 0.2) {
-        return 'pavement';
+        return 'concrete';
       }
     }
     return 'sand';
   }
 
-  // Waterfront Promenade: timber boardwalk wings (|x| >= 18) vs central stone plaza (|x| < 18)
+  // 3. Waterfront Promenade: timber boardwalk wings (|x| >= 18) vs central stone/concrete plaza (|x| < 18)
   if (z >= PROMENADE_START_Z && z <= SEAWALL_Z + 0.2) {
-    return Math.abs(x) >= 18.0 ? 'wood' : 'pavement';
+    return Math.abs(x) >= 18.0 ? 'wood' : 'concrete';
   }
 
-  // Paved streets & sidewalks (NS roads & EW streets)
-  if (
-    Math.abs(x) <= 7.6 ||
-    Math.abs(x + 52) <= 6.0 ||
-    Math.abs(x - 52) <= 6.0 ||
-    Math.abs(z + 15) <= 8.3 ||
-    Math.abs(z + 52) <= 6.0 ||
-    Math.abs(z + 84) <= 6.0
-  ) {
-    return 'pavement';
+  // 4. Asphalt town road carriageways & signalized intersections/crosswalks (checked before sidewalks)
+  const onNSAsphalt =
+    (Math.abs(x) <= 4.5 && z >= -98.0 && z <= PROMENADE_START_Z) ||
+    (Math.abs(x + 52.0) <= 3.7 && z >= -90.0 && z <= PROMENADE_START_Z) ||
+    (Math.abs(x - 52.0) <= 3.7 && z >= -90.0 && z <= PROMENADE_START_Z);
+  const onEWAsphalt =
+    (Math.abs(z + 15.0) <= 5.0 && Math.abs(x) <= 84.0) ||
+    (Math.abs(z + 52.0) <= 3.8 && Math.abs(x) <= 78.0) ||
+    (Math.abs(z + 84.0) <= 3.8 && Math.abs(x) <= 78.0);
+  if (onNSAsphalt || onEWAsphalt) {
+    return 'asphalt';
+  }
+
+  // 5. Raised concrete sidewalks & café terrace strips bordering roads
+  const onNSSidewalk =
+    (Math.abs(x) <= 7.5 && z >= -98.0 && z <= PROMENADE_START_Z) ||
+    (Math.abs(x + 52.0) <= 6.0 && z >= -90.0 && z <= PROMENADE_START_Z) ||
+    (Math.abs(x - 52.0) <= 6.0 && z >= -90.0 && z <= PROMENADE_START_Z);
+  const onEWSidewalk =
+    (Math.abs(z + 15.0) <= 8.3 && Math.abs(x) <= 84.0) ||
+    (Math.abs(z + 52.0) <= 6.0 && Math.abs(x) <= 78.0) ||
+    (Math.abs(z + 84.0) <= 6.0 && Math.abs(x) <= 78.0);
+  if (onNSSidewalk || onEWSidewalk) {
+    return 'concrete';
   }
 
   return 'grass';

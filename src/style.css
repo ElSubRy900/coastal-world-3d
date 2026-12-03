@@ -87,10 +87,6 @@ body {
   border-color: var(--glass-highlight);
 }
 
-.joystick-base.sprinting {
-  border-color: rgba(230, 184, 122, 0.55);
-}
-
 .joystick-ring {
   position: absolute;
   width: 72px;
@@ -121,11 +117,6 @@ body {
 
 .joystick-base.active .joystick-knob {
   transition: border-color 0.12s ease, box-shadow 0.12s ease;
-}
-
-.joystick-base.sprinting .joystick-knob {
-  border-color: rgba(230, 184, 122, 0.85);
-  box-shadow: 0 0 16px rgba(230, 184, 122, 0.4), 0 6px 16px rgba(0, 0, 0, 0.38);
 }
 
 /* 2. Single Top-Right Settings Gear Icon Button */
@@ -161,11 +152,44 @@ body {
   transform: scale(0.93);
 }
 
-/* Contextual Sit & Rest / Stand Up Pill (only visible within 2.2m of bench/seat or seated) */
+/* 3. Sleek Glassmorphic Bottom-Right Hold-to-Run Button (multi-touch camera look enabled while holding!) */
+.run-btn {
+  position: fixed;
+  right: calc(22px + var(--safe-right));
+  bottom: calc(28px + var(--safe-bottom));
+  z-index: 21;
+  width: 64px;
+  height: 64px;
+  border-radius: 50%;
+  border: 1px solid var(--glass-border);
+  background: var(--glass-bg);
+  backdrop-filter: blur(14px) saturate(135%);
+  -webkit-backdrop-filter: blur(14px) saturate(135%);
+  color: rgba(240, 246, 252, 0.88);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  box-shadow: var(--shadow-soft), inset 0 1px 1px rgba(255, 255, 255, 0.14);
+  touch-action: none;
+  transition: background-color 0.14s ease, border-color 0.14s ease, box-shadow 0.14s ease,
+    color 0.14s ease, transform 0.14s ease;
+}
+
+.run-btn.active {
+  background: rgba(230, 184, 122, 0.28);
+  border-color: rgba(230, 184, 122, 0.85);
+  color: #fff8eb;
+  box-shadow: 0 0 20px rgba(230, 184, 122, 0.36), var(--shadow-soft),
+    inset 0 1px 2px rgba(255, 255, 255, 0.32);
+  transform: scale(0.95);
+}
+
+/* Contextual Sit & Rest / Stand Up Pill (only visible within 2.2m of bench/seat or seated; strictly above Run button!) */
 .sit-action-btn {
   position: fixed;
   right: calc(20px + var(--safe-right));
-  bottom: calc(34px + var(--safe-bottom));
+  bottom: calc(108px + var(--safe-bottom));
   z-index: 22;
   display: inline-flex;
   align-items: center;
@@ -480,6 +504,16 @@ body {
   .joystick-knob {
     width: 46px;
     height: 46px;
+  }
+  .run-btn {
+    right: calc(16px + var(--safe-right));
+    bottom: calc(22px + var(--safe-bottom));
+    width: 58px;
+    height: 58px;
+  }
+  .sit-action-btn {
+    right: calc(16px + var(--safe-right));
+    bottom: calc(94px + var(--safe-bottom));
   }
   .settings-modal {
     border-radius: 18px;

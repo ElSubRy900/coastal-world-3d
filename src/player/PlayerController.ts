@@ -14,9 +14,9 @@ const CAPSULE_RADIUS = 0.35;
 const CAPSULE_HEIGHT = 1.70;
 const SEATED_EYE_HEIGHT = 1.22;
 const GRAVITY = 22.0;
-const MIN_WALK_SPEED = 1.25;
-const MAX_WALK_SPEED = 4.2;
-const SPRINT_SPEED = 7.3;
+const MIN_WALK_SPEED = 0.65;
+const MAX_WALK_SPEED = 1.65;
+const RUN_SPEED = 4.3;
 const PHYSICS_STEPS = 4;
 const JOYSTICK_DEADZONE = 0.08;
 
@@ -28,7 +28,12 @@ export class PlayerController {
   private readonly camera: THREE.PerspectiveCamera;
   private readonly worldOctree: Octree;
   private readonly avatar: PlayerAvatar;
-  private readonly onFootstep?: (surface: SurfaceType, isRunning: boolean) => void;
+  private readonly detectSurface: (x: number, y: number, z: number) => SurfaceType;
+  private readonly onFootstep?: (
+    surface: SurfaceType,
+    isRunning: boolean,
+    foot: 'left' | 'right'
+  ) => void;
 
   private cameraMode: CameraMode = 'third';
   private onFloor = false;
@@ -52,7 +57,6 @@ export class PlayerController {
   private readonly smoothLookTarget = new THREE.Vector3();
   private camInitialized = false;
   private headBobPhase = 0;
-  private stepDistanceAccum = 0.45;
 
   // Zero-GC reusable scratch vectors (zero allocations in RAF loop!)
   private readonly tmpForward = new THREE.Vector3();
@@ -68,12 +72,14 @@ export class PlayerController {
     camera: THREE.PerspectiveCamera,
     worldOctree: Octree,
     avatar: PlayerAvatar,
-    onFootstep?: (surface: SurfaceType, isRunning: boolean) => void
+    onFootstep?: (surface: SurfaceType, isRunning: boolean, foot: 'left' | 'right') => void,
+    detectSurface?: (x: number, y: number, z: number) => SurfaceType
   ) {
     this.camera = camera;
     this.worldOctree = worldOctree;
     this.avatar = avatar;
     this.onFootstep = onFootstep;
+    this.detectSurface = detectSurface ?? getSurfaceType;
 
     // Spawn on Coastal Avenue facing South (+Z) framed by cafes, Promenade, Pier, and Ocean
     const spawnX = 0.0;
@@ -279,18 +285,16 @@ export class PlayerController {
         this.tmpWishDir.multiplyScalar(1 / Math.sqrt(lenSq));
       }
 
-      // Smooth proportional speed curve: slight push = realistic walk, outer edge = jog/sprint
-      if (input.sprint && mag >= 0.95) {
-        targetSpeed = SPRINT_SPEED;
+      // Calm realistic human walk on joystick (0.65 -> 1.65 m/s); Run ONLY when Run button or Shift held (4.3 m/s)!
+      const norm = THREE.MathUtils.clamp(
+        (mag - JOYSTICK_DEADZONE) / (1.0 - JOYSTICK_DEADZONE),
+        0,
+        1
+      );
+      if (input.sprint) {
+        targetSpeed = THREE.MathUtils.lerp(2.6, RUN_SPEED, Math.max(0.55, norm));
       } else {
-        const norm = (mag - JOYSTICK_DEADZONE) / (1.0 - JOYSTICK_DEADZONE);
-        if (norm <= 0.72) {
-          const walkT = norm / 0.72;
-          targetSpeed = THREE.MathUtils.lerp(MIN_WALK_SPEED, MAX_WALK_SPEED, walkT);
-        } else {
-          const runT = (norm - 0.72) / 0.28;
-          targetSpeed = THREE.MathUtils.lerp(MAX_WALK_SPEED, SPRINT_SPEED, runT);
-        }
+        targetSpeed = THREE.MathUtils.lerp(MIN_WALK_SPEED, MAX_WALK_SPEED, norm);
       }
     }
 
@@ -302,24 +306,6 @@ export class PlayerController {
     this.syncFootPosition();
     const horizSpeed = Math.hypot(this.velocity.x, this.velocity.z);
 
-    // Surface-aware footsteps synced naturally to walk / run stride
-    if (this.onFloor && horizSpeed > 0.35) {
-      this.stepDistanceAccum += horizSpeed * clampedDt;
-      const isRunning = horizSpeed > 4.65;
-      const strideLength = isRunning ? 1.04 : 0.78;
-      if (this.stepDistanceAccum >= strideLength) {
-        this.stepDistanceAccum -= strideLength;
-        const surface = getSurfaceType(
-          this.footPosition.x,
-          this.footPosition.y,
-          this.footPosition.z
-        );
-        this.onFootstep?.(surface, isRunning);
-      }
-    } else if (!this.onFloor || horizSpeed <= 0.12) {
-      this.stepDistanceAccum = Math.min(this.stepDistanceAccum, 0.52);
-    }
-
     let avatarTargetYaw: number | null = null;
     if (this.cameraMode === 'first') {
       avatarTargetYaw = this.lookYaw + Math.PI;
@@ -327,12 +313,37 @@ export class PlayerController {
       avatarTargetYaw = Math.atan2(this.tmpWishDir.x, this.tmpWishDir.z);
     }
 
-    this.avatar.update(clampedDt, this.footPosition, horizSpeed, avatarTargetYaw, false);
+    // Footsteps fire strictly on PlayerAvatar's exact Left/Right heel-strike phase while grounded & moving!
+    this.avatar.update(
+      clampedDt,
+      this.footPosition,
+      horizSpeed,
+      avatarTargetYaw,
+      false,
+      this.onFloor,
+      (foot, isRunning) => {
+        if (!this.onFootstep) return;
+        const surface = this.detectSurface(
+          this.footPosition.x,
+          this.footPosition.y,
+          this.footPosition.z
+        );
+        this.onFootstep(surface, isRunning, foot);
+      }
+    );
     this.updateCamera(clampedDt, horizSpeed);
   }
 
+  public getCurrentSpeed(): number {
+    return Math.hypot(this.velocity.x, this.velocity.z);
+  }
+
+  public getLookYaw(): number {
+    return this.cameraMode === 'orbit' ? this.orbitYaw : this.lookYaw;
+  }
+
   private stepPhysics(subDt: number, hasMoveInput: boolean, targetSpeed: number): void {
-    const accelRate = this.onFloor ? 16.0 : 5.0;
+    const accelRate = this.onFloor ? 10.5 : 4.5;
     const desiredVx = this.tmpWishDir.x * targetSpeed;
     const desiredVz = this.tmpWishDir.z * targetSpeed;
 
@@ -419,15 +430,17 @@ export class PlayerController {
 
   private updateCamera(dt: number, horizSpeed: number): void {
     if (this.cameraMode === 'first') {
-      const speedFactor = THREE.MathUtils.clamp(horizSpeed / MAX_WALK_SPEED, 0, 1.5);
+      const walkRatio = THREE.MathUtils.clamp(horizSpeed / MAX_WALK_SPEED, 0, 1);
+      const runRatio = THREE.MathUtils.clamp((horizSpeed - 2.15) / 1.85, 0, 1);
       if (this.onFloor && horizSpeed > 0.2) {
-        this.headBobPhase += dt * (6.2 + speedFactor * 3.4);
+        const cadence = THREE.MathUtils.lerp(4.4, 7.2, walkRatio) + runRatio * 3.85;
+        this.headBobPhase += dt * cadence;
       } else {
         this.headBobPhase = THREE.MathUtils.lerp(this.headBobPhase, 0, Math.min(1, dt * 6));
       }
-      const bobWeight = this.onFloor ? Math.min(1, horizSpeed / 3.2) : 0;
-      const bobY = Math.sin(this.headBobPhase * 2.0) * 0.032 * bobWeight;
-      const bobSide = Math.cos(this.headBobPhase) * 0.016 * bobWeight;
+      const bobWeight = this.onFloor ? THREE.MathUtils.clamp(horizSpeed / 1.5, 0, 1.25) : 0;
+      const bobY = Math.sin(this.headBobPhase * 2.0) * 0.024 * bobWeight;
+      const bobSide = Math.cos(this.headBobPhase) * 0.012 * bobWeight;
 
       const eyeHeight = THREE.MathUtils.lerp(CAPSULE_HEIGHT, SEATED_EYE_HEIGHT, this.sitBlend);
       const eyeX = this.footPosition.x + Math.cos(this.lookYaw) * bobSide;

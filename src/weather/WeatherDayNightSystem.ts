@@ -22,8 +22,8 @@ const WEATHER_PRESETS: Record<WeatherPreset, WeatherTargetParams> = {
     rainIntensity: 0.0,
     wetness: 0.0,
     windStrength: 0.18,
-    turbidity: 2.6,
-    rayleigh: 1.9,
+    turbidity: 2.2,
+    rayleigh: 2.35,
     sunDimming: 1.0,
     thunderEnabled: false,
   },
@@ -33,8 +33,8 @@ const WEATHER_PRESETS: Record<WeatherPreset, WeatherTargetParams> = {
     rainIntensity: 0.0,
     wetness: 0.06,
     windStrength: 0.36,
-    turbidity: 6.8,
-    rayleigh: 1.35,
+    turbidity: 6.4,
+    rayleigh: 1.55,
     sunDimming: 0.62,
     thunderEnabled: false,
   },
@@ -44,8 +44,8 @@ const WEATHER_PRESETS: Record<WeatherPreset, WeatherTargetParams> = {
     rainIntensity: 0.0,
     wetness: 0.42,
     windStrength: 0.22,
-    turbidity: 9.5,
-    rayleigh: 0.9,
+    turbidity: 9.2,
+    rayleigh: 1.0,
     sunDimming: 0.36,
     thunderEnabled: false,
   },
@@ -55,8 +55,8 @@ const WEATHER_PRESETS: Record<WeatherPreset, WeatherTargetParams> = {
     rainIntensity: 0.68,
     wetness: 0.92,
     windStrength: 0.58,
-    turbidity: 10.0,
-    rayleigh: 0.85,
+    turbidity: 9.8,
+    rayleigh: 0.9,
     sunDimming: 0.26,
     thunderEnabled: false,
   },
@@ -66,8 +66,8 @@ const WEATHER_PRESETS: Record<WeatherPreset, WeatherTargetParams> = {
     rainIntensity: 1.0,
     wetness: 1.0,
     windStrength: 0.95,
-    turbidity: 11.5,
-    rayleigh: 0.65,
+    turbidity: 11.2,
+    rayleigh: 0.7,
     sunDimming: 0.15,
     thunderEnabled: true,
   },
@@ -88,12 +88,13 @@ export class WeatherDayNightSystem {
   public readonly sunDirection = new THREE.Vector3(0.3, 0.4, 0.85).normalize();
   public readonly waterSunColor = new THREE.Color(0xffd79e);
   public readonly deepWaterColor = new THREE.Color(0x094a68);
-  public readonly skyReflColor = new THREE.Color(0x6da6d8);
-  public readonly horizonReflColor = new THREE.Color(0xc5dced);
-  public readonly fogColor = new THREE.Color(0x8bbbe0);
+  public readonly skyReflColor = new THREE.Color(0x5c96cb);
+  public readonly horizonReflColor = new THREE.Color(0x9bc1de);
+  public readonly fogColor = new THREE.Color(0x7baad2);
   public fogDensity = 0.0011;
 
   public nightFactor = 0;
+  public recommendedExposure = 0.88;
   public windStrength = 0.18;
   public rainIntensity = 0;
   public wetness = 0;
@@ -154,20 +155,20 @@ export class WeatherDayNightSystem {
   private readonly tmpSunWarmth = new THREE.Color();
   private readonly tmpFogColor = new THREE.Color();
 
-  private readonly cDayFog = new THREE.Color(0x8bbbe0);
-  private readonly cSunsetFog = new THREE.Color(0xd99672);
-  private readonly cNightFog = new THREE.Color(0x0b1522);
+  private readonly cDayFog = new THREE.Color(0x7baad2);
+  private readonly cSunsetFog = new THREE.Color(0xc98766);
+  private readonly cNightFog = new THREE.Color(0x101c2d);
   private readonly cStormFog = new THREE.Color(0x2a3644);
-  private readonly cSunDay = new THREE.Color(0xfff4e2);
+  private readonly cSunDay = new THREE.Color(0xfff2de);
   private readonly cSunSet = new THREE.Color(0xff944d);
   private readonly cWaterStorm = new THREE.Color(0x1b303e);
-  private readonly cWaterNight = new THREE.Color(0x04111e);
-  private readonly cHemiSet = new THREE.Color(0xe09f78);
-  private readonly cHemiNight = new THREE.Color(0x1e324c);
-  private readonly cGroundNight = new THREE.Color(0x111824);
-  private readonly cSkyDayRefl = new THREE.Color(0x4b8ec9);
-  private readonly cSkySetRefl = new THREE.Color(0xd47d56);
-  private readonly cSkyNightRefl = new THREE.Color(0x0d1b2d);
+  private readonly cWaterNight = new THREE.Color(0x061626);
+  private readonly cHemiSet = new THREE.Color(0xd89974);
+  private readonly cHemiNight = new THREE.Color(0x2d4268);
+  private readonly cGroundNight = new THREE.Color(0x1a2334);
+  private readonly cSkyDayRefl = new THREE.Color(0x4585c0);
+  private readonly cSkySetRefl = new THREE.Color(0xc97650);
+  private readonly cSkyNightRefl = new THREE.Color(0x16263d);
   private readonly cFlashFog = new THREE.Color(0x9ec0e6);
 
   constructor(
@@ -186,18 +187,32 @@ export class WeatherDayNightSystem {
     this.sky.updateMatrix();
     scene.add(this.sky);
     const skyUniforms = this.sky.material.uniforms;
-    skyUniforms['mieCoefficient'].value = 0.005;
-    skyUniforms['mieDirectionalG'].value = 0.82;
+    skyUniforms['mieCoefficient'].value = 0.0032;
+    skyUniforms['mieDirectionalG'].value = 0.80;
+    skyUniforms['uSkyGain'] = { value: 0.44 };
+    skyUniforms['uNightBlend'] = { value: 0.0 };
+    // Calibrate Sky.js HDR radiance for our balanced 0.88-1.05 exposure (crisp blue midday sky + deep indigo starlit night!)
+    this.sky.material.fragmentShader =
+      `uniform float uSkyGain;\nuniform float uNightBlend;\n` +
+      this.sky.material.fragmentShader.replace(
+        'gl_FragColor = vec4( retColor, 1.0 );',
+        `vec3 calibratedSky = retColor * uSkyGain;
+        float skyElev = clamp( direction.y, 0.0, 1.0 );
+        vec3 deepNightSky = mix( vec3( 0.014, 0.028, 0.056 ), vec3( 0.004, 0.009, 0.022 ), pow( skyElev, 0.55 ) );
+        calibratedSky = mix( calibratedSky, deepNightSky, uNightBlend );
+        gl_FragColor = vec4( calibratedSky, 1.0 );`
+      );
+    this.sky.material.needsUpdate = true;
 
     // 2. Exponential Atmospheric Fog
-    this.fog = new THREE.FogExp2(0x8bbbe0, 0.0011);
+    this.fog = new THREE.FogExp2(0x7baad2, 0.0011);
     scene.fog = this.fog;
 
     // 3. Strictly ONE shadow-casting light (Sun DirectionalLight) with tight ±55m texel-snapped frustum
-    this.hemiLight = new THREE.HemisphereLight(0x8dc2eb, 0x695e4f, 1.3);
+    this.hemiLight = new THREE.HemisphereLight(0x88bce4, 0x62574a, 0.60);
     scene.add(this.hemiLight);
 
-    this.sunLight = new THREE.DirectionalLight(0xfff4e2, 4.8);
+    this.sunLight = new THREE.DirectionalLight(0xfff2de, 1.85);
     this.sunLight.castShadow = true;
     this.sunLight.shadow.mapSize.set(1024, 1024);
     this.sunLight.shadow.camera.near = 4;
@@ -212,7 +227,7 @@ export class WeatherDayNightSystem {
     scene.add(this.sunLight);
     scene.add(this.sunLight.target);
 
-    this.moonLight = new THREE.DirectionalLight(0x8db2dc, 0.0);
+    this.moonLight = new THREE.DirectionalLight(0xa8c6f0, 0.0);
     this.moonLight.castShadow = false;
     scene.add(this.moonLight);
     scene.add(this.moonLight.target);
@@ -408,6 +423,12 @@ export class WeatherDayNightSystem {
       (1.0 - THREE.MathUtils.smoothstep(sunY, 0.08, 0.34));
     this.nightFactor = 1.0 - THREE.MathUtils.smoothstep(sunY, -0.09, 0.08);
 
+    // Dynamically calibrate Sky.js HDR radiance for glare-free azure noon, rich sunset & deep indigo night
+    const skyUniforms = this.sky.material.uniforms;
+    skyUniforms['uSkyGain'].value =
+      THREE.MathUtils.lerp(0.56, 0.38, dayFactor) + sunsetFactor * 0.14;
+    skyUniforms['uNightBlend'].value = THREE.MathUtils.smoothstep(this.nightFactor, 0.35, 0.92);
+
     const stormDuskBoost = (1.0 - this.cur.sunDimming) * 0.42;
     const effectiveLampFactor = THREE.MathUtils.clamp(
       Math.max(this.nightFactor, stormDuskBoost > 0.32 ? 0.55 : 0),
@@ -447,7 +468,8 @@ export class WeatherDayNightSystem {
 
     this.tmpSunWarmth.copy(this.cSunDay).lerp(this.cSunSet, sunsetFactor);
     this.sunLight.color.copy(this.tmpSunWarmth);
-    this.sunLight.intensity = dayFactor * 5.2 * this.cur.sunDimming;
+    // Balanced glare-free midday sun (1.85 max) & soft silver-blue moonlit night (0.48)
+    this.sunLight.intensity = dayFactor * 1.85 * this.cur.sunDimming;
 
     this.moonLight.target.position.set(playerPos.x, playerPos.y, playerPos.z);
     this.moonLight.target.updateMatrixWorld();
@@ -455,7 +477,13 @@ export class WeatherDayNightSystem {
       .copy(this.tmpMoonVec)
       .multiplyScalar(95)
       .add(this.moonLight.target.position);
-    this.moonLight.intensity = this.nightFactor * 1.15 * (0.4 + 0.6 * this.cur.sunDimming);
+    this.moonLight.intensity = this.nightFactor * 0.48 * (0.55 + 0.45 * this.cur.sunDimming);
+
+    // Dynamic ACES toneMappingExposure: ~0.88 glare-free noon -> ~0.94 golden sunset -> ~1.05 readable moonlit night
+    const baseExposure = THREE.MathUtils.lerp(0.88, 1.05, this.nightFactor);
+    const sunsetLift = sunsetFactor * 0.055;
+    const overcastLift = (1.0 - this.cur.sunDimming) * 0.04 * dayFactor;
+    this.recommendedExposure = THREE.MathUtils.clamp(baseExposure + sunsetLift + overcastLift, 0.85, 1.08);
 
     this.skyElapsed += dt;
 
@@ -480,42 +508,42 @@ export class WeatherDayNightSystem {
       this.moonGroup.lookAt(cameraPos);
       const moonAlpha = this.nightFactor * Math.max(0.22, clearSkyVis);
       this.moonMat.opacity = moonAlpha;
-      this.moonHaloMat.opacity = moonAlpha * 0.58;
+      this.moonHaloMat.opacity = moonAlpha * 0.52;
     }
 
     // Water specular direction & tint + Lightweight Ocean sky/horizon reflection colors
     if (this.nightFactor > 0.65) {
       this.sunDirection.copy(this.tmpMoonVec);
-      this.waterSunColor.setHex(0xa8cef0).multiplyScalar(0.85 * Math.max(0.25, clearSkyVis));
+      this.waterSunColor.setHex(0xa8cef0).multiplyScalar(0.68 * Math.max(0.3, clearSkyVis));
     } else {
       this.sunDirection.copy(this.tmpSunVec);
-      this.waterSunColor.copy(this.tmpSunWarmth).multiplyScalar(0.55 + 0.65 * this.cur.sunDimming);
+      this.waterSunColor.copy(this.tmpSunWarmth).multiplyScalar(0.42 + 0.48 * this.cur.sunDimming);
     }
 
     this.deepWaterColor
       .setHex(0x094a68)
       .lerp(this.cWaterStorm, 1.0 - this.cur.sunDimming)
-      .lerp(this.cWaterNight, this.nightFactor * 0.85);
+      .lerp(this.cWaterNight, this.nightFactor * 0.82);
 
     this.skyReflColor
       .copy(this.cSkyDayRefl)
       .lerp(this.cSkySetRefl, sunsetFactor * 0.72)
       .lerp(this.cStormFog, (1.0 - this.cur.sunDimming) * 0.75)
-      .lerp(this.cSkyNightRefl, this.nightFactor * 0.92);
+      .lerp(this.cSkyNightRefl, this.nightFactor * 0.90);
 
-    // Hemisphere ambient & HDRI environment intensity (zero PMREM calls!)
+    // Balanced Hemisphere ambient & HDRI environment intensity (0.60 day / 0.46 moonlit night; zero PMREM calls!)
     this.hemiLight.color
-      .setHex(0x8dc2eb)
+      .setHex(0x88bce4)
       .lerp(this.cHemiSet, sunsetFactor * 0.65)
       .lerp(this.cHemiNight, this.nightFactor);
     this.hemiLight.groundColor
-      .setHex(0x695e4f)
+      .setHex(0x62574a)
       .lerp(this.cGroundNight, this.nightFactor);
     this.hemiLight.intensity =
-      THREE.MathUtils.lerp(0.62, 1.52, dayFactor) * (0.55 + 0.45 * this.cur.sunDimming);
+      THREE.MathUtils.lerp(0.46, 0.60, dayFactor) * (0.76 + 0.24 * this.cur.sunDimming);
 
     this.scene.environmentIntensity =
-      THREE.MathUtils.lerp(0.32, 1.22, dayFactor) * (0.45 + 0.55 * this.cur.sunDimming);
+      THREE.MathUtils.lerp(0.28, 0.56, dayFactor) * (0.58 + 0.42 * this.cur.sunDimming);
 
     // 5. Update Atmospheric Fog Color & Density
     this.tmpFogColor
@@ -547,6 +575,17 @@ export class WeatherDayNightSystem {
     cu['uNightFactor'].value = this.nightFactor;
     cu['uStormFactor'].value = 1.0 - this.cur.sunDimming;
     cu['uLightningFlash'].value = this.lightningFlashIntensity;
+  }
+
+  public getLightingDebugState() {
+    return {
+      exposure: Number(this.recommendedExposure.toFixed(3)),
+      sunIntensity: Number(this.sunLight.intensity.toFixed(3)),
+      hemiIntensity: Number(this.hemiLight.intensity.toFixed(3)),
+      moonIntensity: Number(this.moonLight.intensity.toFixed(3)),
+      envIntensity: Number(this.scene.environmentIntensity.toFixed(3)),
+      nightFactor: Number(this.nightFactor.toFixed(3)),
+    };
   }
 
   private createStarfieldMilkyWayDome(): { mesh: THREE.Mesh; material: THREE.ShaderMaterial } {
@@ -798,18 +837,18 @@ export class WeatherDayNightSystem {
           float sunSilver = pow(sunAlign, 8.0) * (1.0 - uNightFactor) * (0.45 + 0.55 * (1.0 - density));
           float moonSilver = pow(moonAlign, 7.0) * uNightFactor * (0.35 + 0.45 * (1.0 - density));
 
-          // Time-of-day physically inspired sunlit & shadow cloud palettes
-          vec3 dayLit = vec3(0.99, 0.99, 1.0);
-          vec3 dayShadow = vec3(0.58, 0.67, 0.79);
+          // Time-of-day physically inspired sunlit & shadow cloud palettes (capped <= 0.78 sRGB at noon for zero glare!)
+          vec3 dayLit = vec3(0.76, 0.77, 0.79);
+          vec3 dayShadow = vec3(0.45, 0.53, 0.64);
 
-          vec3 sunsetLit = vec3(1.0, 0.67, 0.42);
-          vec3 sunsetShadow = vec3(0.42, 0.30, 0.46);
+          vec3 sunsetLit = vec3(0.92, 0.61, 0.38);
+          vec3 sunsetShadow = vec3(0.38, 0.27, 0.42);
 
-          vec3 stormLit = vec3(0.44, 0.48, 0.54);
-          vec3 stormShadow = vec3(0.18, 0.21, 0.26);
+          vec3 stormLit = vec3(0.38, 0.42, 0.48);
+          vec3 stormShadow = vec3(0.16, 0.19, 0.24);
 
-          vec3 nightLit = vec3(0.17, 0.23, 0.33);
-          vec3 nightShadow = vec3(0.05, 0.08, 0.13);
+          vec3 nightLit = vec3(0.20, 0.27, 0.38);
+          vec3 nightShadow = vec3(0.07, 0.11, 0.17);
 
           vec3 cLit = mix(dayLit, sunsetLit, uSunsetFactor * 0.88);
           vec3 cShd = mix(dayShadow, sunsetShadow, uSunsetFactor * 0.85);

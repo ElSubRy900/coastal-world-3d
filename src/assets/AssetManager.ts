@@ -187,7 +187,7 @@ export class AssetManager {
     this.registerWetSurface(asphalt, 0.86, 0.14, 0.70, 0.85, 1.9);
 
     const sidewalk = this.createPBRMaterial({
-      baseColor: 0xcfd2d4,
+      baseColor: 0xb5b8ba,
       roughness: 0.82,
       metalness: 0.03,
       repeat: [16, 16],
@@ -204,7 +204,7 @@ export class AssetManager {
     const driveway = sidewalk;
 
     const boardwalkWood = this.createPBRMaterial({
-      baseColor: 0xb99878,
+      baseColor: 0xb08f70,
       roughness: 0.74,
       metalness: 0.04,
       repeat: [28, 6],
@@ -219,7 +219,7 @@ export class AssetManager {
     const pierWood = boardwalkWood;
 
     const plazaStone = this.createPBRMaterial({
-      baseColor: 0xd8d2c7,
+      baseColor: 0xbeb8ad,
       roughness: 0.76,
       metalness: 0.05,
       repeat: [12, 8],
@@ -232,7 +232,7 @@ export class AssetManager {
     this.registerWetSurface(plazaStone, 0.76, 0.18, 0.75, 0.9, 1.8);
 
     const seawallStone = this.createPBRMaterial({
-      baseColor: 0xbcb6aa,
+      baseColor: 0xb0aa9e,
       roughness: 0.84,
       metalness: 0.04,
       repeat: [24, 2],
@@ -245,7 +245,7 @@ export class AssetManager {
     this.registerWetSurface(seawallStone, 0.84, 0.28, 0.74, 0.8, 1.45);
 
     const sandDry = this.createPBRMaterial({
-      baseColor: 0xe6d6b8,
+      baseColor: 0xc6b89e,
       roughness: 0.88,
       metalness: 0.02,
       repeat: [26, 10],
@@ -359,9 +359,9 @@ export class AssetManager {
     this.registerWetSurface(roofCharcoal, 0.7, 0.25, 0.76, 0.85, 1.55);
 
     const trimWhite = new THREE.MeshStandardMaterial({
-      color: 0xf1efe9,
-      roughness: 0.52,
-      metalness: 0.05,
+      color: 0xc6c4be,
+      roughness: 0.56,
+      metalness: 0.04,
     });
 
     const darkMetal = new THREE.MeshStandardMaterial({
@@ -372,10 +372,10 @@ export class AssetManager {
     });
 
     const brushedSteel = new THREE.MeshStandardMaterial({
-      color: 0xb9c2c9,
+      color: 0xaab4bc,
       roughness: 0.28,
       metalness: 0.88,
-      envMapIntensity: 1.5,
+      envMapIntensity: 1.4,
     });
 
     const darkWood = this.createPBRMaterial({
@@ -391,18 +391,18 @@ export class AssetManager {
     });
 
     const roadMarking = new THREE.MeshStandardMaterial({
-      color: 0xebeae4,
-      roughness: 0.62,
+      color: 0xc2c0ba,
+      roughness: 0.66,
       metalness: 0.02,
       polygonOffset: true,
       polygonOffsetFactor: -2,
       polygonOffsetUnits: -2,
     });
-    this.registerWetSurface(roadMarking, 0.62, 0.2, 0.88, 0.8, 1.5);
+    this.registerWetSurface(roadMarking, 0.66, 0.22, 0.88, 0.8, 1.5);
 
     const roadYellowMarking = new THREE.MeshStandardMaterial({
-      color: 0xd9ad4e,
-      roughness: 0.62,
+      color: 0xc59b46,
+      roughness: 0.66,
       metalness: 0.02,
       polygonOffset: true,
       polygonOffsetFactor: -2,
@@ -487,12 +487,12 @@ export class AssetManager {
       grass,
       cliffRock,
       brickWall,
-      plasterWarm: makePlasterVariant(0xead9c3),
-      plasterWhite: makePlasterVariant(0xf2efe9),
-      plasterCream: makePlasterVariant(0xf0e4ce),
-      plasterSeafoam: makePlasterVariant(0xd3e0de),
-      plasterTerracotta: makePlasterVariant(0xdfb299),
-      plasterSlate: makePlasterVariant(0xc7d0d8),
+      plasterWarm: makePlasterVariant(0xc3b39d),
+      plasterWhite: makePlasterVariant(0xc6c3bc),
+      plasterCream: makePlasterVariant(0xc5ba9f),
+      plasterSeafoam: makePlasterVariant(0xaec0be),
+      plasterTerracotta: makePlasterVariant(0xc09680),
+      plasterSlate: makePlasterVariant(0xaab4bc),
       roofTerracotta,
       roofSlate,
       roofCharcoal,
@@ -614,20 +614,20 @@ export class AssetManager {
     if (Math.abs(n - this.lastNightFactor) < 0.002) return;
     this.lastNightFactor = n;
 
-    // Smooth warm night activation above HDR bloom threshold
+    // Smooth warm night activation balanced for 1.05 night toneMappingExposure
     const windowGlow = Math.pow(n, 1.12);
     for (let i = 0; i < this.windowMaterials.length; i++) {
-      const variance = 0.82 + i * 0.24;
-      this.windowMaterials[i].emissiveIntensity = windowGlow * 3.1 * variance;
+      const variance = 0.84 + i * 0.22;
+      this.windowMaterials[i].emissiveIntensity = windowGlow * 2.15 * variance;
     }
     for (let i = 0; i < this.shopWindowMaterials.length; i++) {
-      this.shopWindowMaterials[i].emissiveIntensity = 0.08 + windowGlow * 3.5;
+      this.shopWindowMaterials[i].emissiveIntensity = 0.05 + windowGlow * 2.45;
     }
 
-    this.lampBulbMaterial.emissiveIntensity = 0.08 + n * 6.4;
-    this.porchSconceMaterial.emissiveIntensity = 0.06 + n * 4.5;
-    this.lampHaloMaterial.opacity = n * 0.72;
-    this.lampPoolMaterial.opacity = n * 0.34;
+    this.lampBulbMaterial.emissiveIntensity = 0.06 + n * 4.4;
+    this.porchSconceMaterial.emissiveIntensity = 0.04 + n * 3.1;
+    this.lampHaloMaterial.opacity = n * 0.68;
+    this.lampPoolMaterial.opacity = n * 0.30;
   }
 
   private registerWetSurface(

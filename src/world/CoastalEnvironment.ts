@@ -2,7 +2,7 @@ import * as THREE from 'three';
 import { Water } from 'three/addons/objects/Water.js';
 import { Octree } from 'three/addons/math/Octree.js';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
-import type { InteractiveSeat, QualityPreset } from '../types';
+import type { InteractiveSeat, QualityPreset, SurfaceType } from '../types';
 import { AssetManager } from '../assets/AssetManager';
 import { ArchitectureBuilder } from './ArchitectureBuilder';
 import { LightweightCoastalOcean } from './LightweightCoastalOcean';
@@ -18,6 +18,7 @@ import {
   PROMENADE_START_Z,
   SEAWALL_Z,
   WATERLINE_Z,
+  getSurfaceType,
   getTerrainHeight,
   getTownProfileY,
   isSeawallOpening,
@@ -27,6 +28,7 @@ const LAMP_POINT_LIGHT_POOL = 6;
 const LAMP_ENTER_RADIUS = 24.5;
 const LAMP_EXIT_RADIUS = 28.5;
 const LAMP_FADE_START = 13.0;
+const RAY_DOWN = new THREE.Vector3(0, -1, 0);
 
 export class CoastalEnvironment {
   public readonly visualGroup = new THREE.Group();
@@ -40,6 +42,9 @@ export class CoastalEnvironment {
   private readonly staticBuildGroup = new THREE.Group();
   private readonly colliderMat = new THREE.MeshBasicMaterial({ visible: false });
   private readonly unitBox = new THREE.BoxGeometry(1, 1, 1);
+  private readonly walkableSurfaceMeshes: THREE.Mesh[] = [];
+  private readonly surfaceRaycaster = new THREE.Raycaster();
+  private readonly tmpRayOrigin = new THREE.Vector3();
 
   private readonly liteOcean: LightweightCoastalOcean;
   private reflectiveWater: Water | null = null;
@@ -82,6 +87,15 @@ export class CoastalEnvironment {
     mergeStaticHierarchy(this.staticBuildGroup, this.visualGroup);
     this.staticBuildGroup.clear();
 
+    // Collect merged walkable ground meshes tagged with userData.surfaceType for exact downward raycast detection
+    for (const child of this.visualGroup.children) {
+      if ((child as THREE.Mesh).isMesh && typeof child.userData?.surfaceType === 'string') {
+        this.walkableSurfaceMeshes.push(child as THREE.Mesh);
+      }
+    }
+    this.surfaceRaycaster.near = 0.01;
+    this.surfaceRaycaster.far = 1.1;
+
     // 3. Build repeated world props as GPU InstancedMeshes (streetlamps, traffic signals, benches, trees, boulders)
     this.buildInstancedStreetlamps();
     this.trafficSignals = new TrafficSignalSystem(
@@ -114,6 +128,25 @@ export class CoastalEnvironment {
     });
     this.unitBox.dispose();
     this.collisionGroup.clear();
+  }
+
+  /**
+   * Exact footstep surface detection directly beneath the player's feet using downward raycast
+   * against tagged walkable ground meshes, falling back to spatial TerrainElevation classification.
+   */
+  public detectSurfaceAt(x: number, y: number, z: number): SurfaceType {
+    if (this.walkableSurfaceMeshes.length > 0) {
+      this.tmpRayOrigin.set(x, y + 0.38, z);
+      this.surfaceRaycaster.set(this.tmpRayOrigin, RAY_DOWN);
+      const hits = this.surfaceRaycaster.intersectObjects(this.walkableSurfaceMeshes, false);
+      for (let i = 0; i < hits.length; i++) {
+        const h = hits[i];
+        if (h.face && h.face.normal.y < 0.45) continue;
+        const tag = h.object.userData?.surfaceType as SurfaceType | undefined;
+        if (tag) return tag;
+      }
+    }
+    return getSurfaceType(x, y, z);
   }
 
   public setQuality(quality: QualityPreset): void {
@@ -238,7 +271,7 @@ export class CoastalEnvironment {
       }
 
       const radial = 1.0 - THREE.MathUtils.smoothstep(dist, LAMP_FADE_START, LAMP_EXIT_RADIUS);
-      this.activeLampPointLights[s].intensity = nightFactor * 26.0 * this.slotAlpha[s] * radial;
+      this.activeLampPointLights[s].intensity = nightFactor * 18.5 * this.slotAlpha[s] * radial;
     }
 
     // 4b. Assign any free slots to the closest unassigned lamp within ENTER_RADIUS (fading UP from 0)
@@ -388,6 +421,7 @@ export class CoastalEnvironment {
     const landMesh = new THREE.Mesh(landGeo, this.assets.materials.grass);
     landMesh.castShadow = false;
     landMesh.receiveShadow = true;
+    landMesh.userData.surfaceType = 'grass';
     this.staticBuildGroup.add(landMesh);
 
     const landColGeo = new THREE.PlaneGeometry(224, 154, 27, 29);
@@ -416,6 +450,7 @@ export class CoastalEnvironment {
     const beachMesh = new THREE.Mesh(beachGeo, this.assets.materials.sandDry);
     beachMesh.castShadow = false;
     beachMesh.receiveShadow = true;
+    beachMesh.userData.surfaceType = 'sand';
     this.staticBuildGroup.add(beachMesh);
 
     const beachColGeo = new THREE.PlaneGeometry(224, 42, 23, 9);
@@ -443,6 +478,7 @@ export class CoastalEnvironment {
     const wetMesh = new THREE.Mesh(wetGeo, this.assets.materials.sandWet);
     wetMesh.castShadow = false;
     wetMesh.receiveShadow = true;
+    wetMesh.userData.surfaceType = 'sand';
     this.staticBuildGroup.add(wetMesh);
 
     // Animated shoreline surf foam ribbon (kept directly in visualGroup since it surges smoothly)
@@ -518,6 +554,7 @@ export class CoastalEnvironment {
     const roadMesh = new THREE.Mesh(roadGeo, this.assets.materials.asphalt);
     roadMesh.castShadow = false;
     roadMesh.receiveShadow = true;
+    roadMesh.userData.surfaceType = 'asphalt';
     this.staticBuildGroup.add(roadMesh);
 
     if (withDashedLine) {
@@ -537,6 +574,7 @@ export class CoastalEnvironment {
         const dash = new THREE.Mesh(dashGeo, this.assets.materials.roadYellowMarking);
         dash.castShadow = false;
         dash.receiveShadow = true;
+        dash.userData.surfaceType = 'asphalt';
         this.staticBuildGroup.add(dash);
       }
     }
@@ -583,6 +621,7 @@ export class CoastalEnvironment {
     const topMesh = new THREE.Mesh(topGeo, this.assets.materials.sidewalk);
     topMesh.castShadow = false;
     topMesh.receiveShadow = true;
+    topMesh.userData.surfaceType = 'concrete';
     this.staticBuildGroup.add(topMesh);
 
     const colGeo = new THREE.PlaneGeometry(width, len, 1, Math.min(6, segs));
@@ -616,6 +655,7 @@ export class CoastalEnvironment {
       const curbMesh = new THREE.Mesh(sideGeo, this.assets.materials.curb);
       curbMesh.castShadow = false;
       curbMesh.receiveShadow = true;
+      curbMesh.userData.surfaceType = 'concrete';
       this.staticBuildGroup.add(curbMesh);
     }
   }
@@ -643,6 +683,7 @@ export class CoastalEnvironment {
       segMesh.position.set((xa + xb) * 0.5, baseY + 0.03, centerZ);
       segMesh.castShadow = false;
       segMesh.receiveShadow = true;
+      segMesh.userData.surfaceType = 'asphalt';
       this.staticBuildGroup.add(segMesh);
     }
 
@@ -656,6 +697,7 @@ export class CoastalEnvironment {
       dash.position.set(x, baseY + 0.072, centerZ);
       dash.castShadow = false;
       dash.receiveShadow = true;
+      dash.userData.surfaceType = 'asphalt';
       this.staticBuildGroup.add(dash);
     }
 
@@ -676,6 +718,7 @@ export class CoastalEnvironment {
         sw.position.set(cx, baseY + 0.025 + curbH * 0.5, cz);
         sw.castShadow = false;
         sw.receiveShadow = true;
+        sw.userData.surfaceType = 'concrete';
         this.staticBuildGroup.add(sw);
         this.addBoxCollider(cx, baseY + 0.025 + curbH * 0.5, cz, span, curbH, sidewalkWidth);
       }
@@ -700,6 +743,7 @@ export class CoastalEnvironment {
       stripe.position.set(x, y, z);
       stripe.castShadow = false;
       stripe.receiveShadow = true;
+      stripe.userData.surfaceType = 'asphalt';
       this.staticBuildGroup.add(stripe);
     }
   }
@@ -709,16 +753,17 @@ export class CoastalEnvironment {
     const promDepth = SEAWALL_Z - PROMENADE_START_Z;
     const promCenterZ = (PROMENADE_START_Z + SEAWALL_Z) * 0.5;
 
-    for (const [xa, xb, mat] of [
-      [-88, -18, this.assets.materials.boardwalkWood],
-      [-18, 18, this.assets.materials.plazaStone],
-      [18, 88, this.assets.materials.boardwalkWood],
-    ] as [number, number, THREE.MeshStandardMaterial][]) {
+    for (const [xa, xb, mat, surfaceTag] of [
+      [-88, -18, this.assets.materials.boardwalkWood, 'wood'],
+      [-18, 18, this.assets.materials.plazaStone, 'concrete'],
+      [18, 88, this.assets.materials.boardwalkWood, 'wood'],
+    ] as [number, number, THREE.MeshStandardMaterial, SurfaceType][]) {
       const w = xb - xa;
       const deck = new THREE.Mesh(new THREE.BoxGeometry(w, 0.14, promDepth), mat);
       deck.position.set((xa + xb) * 0.5, promY + 0.02, promCenterZ);
       deck.castShadow = false;
       deck.receiveShadow = true;
+      deck.userData.surfaceType = surfaceTag;
       this.staticBuildGroup.add(deck);
       this.addBoxCollider((xa + xb) * 0.5, promY + 0.02, promCenterZ, w, 0.14, promDepth);
     }
@@ -742,6 +787,7 @@ export class CoastalEnvironment {
     ringInner.position.set(0, promY + 0.128, 32.0);
     ringInner.castShadow = false;
     ringInner.receiveShadow = true;
+    ringInner.userData.surfaceType = 'concrete';
     this.staticBuildGroup.add(ringInner);
 
     // Vertical Stone Seawall Retention Face
@@ -788,6 +834,7 @@ export class CoastalEnvironment {
         stepMesh.position.set(st.centerX, st.yBottom - 0.35 + blockH * 0.5, treadZ);
         stepMesh.castShadow = false;
         stepMesh.receiveShadow = true;
+        stepMesh.userData.surfaceType = 'concrete';
         this.staticBuildGroup.add(stepMesh);
       }
 
@@ -850,6 +897,7 @@ export class CoastalEnvironment {
     pierDeck.position.set(PIER_SPEC.centerX, PIER_SPEC.deckY - 0.03, pierCenterZ);
     pierDeck.castShadow = true;
     pierDeck.receiveShadow = true;
+    pierDeck.userData.surfaceType = 'wood';
     this.staticBuildGroup.add(pierDeck);
     this.addBoxCollider(
       PIER_SPEC.centerX,

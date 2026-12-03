@@ -24,8 +24,6 @@ export interface UICallbacks {
   onFirstInteraction: () => void;
 }
 
-const SPRINT_THRESHOLD = 0.78;
-
 export class InputAndUI {
   public readonly movementState: MovementInputState = {
     moveX: 0,
@@ -37,7 +35,7 @@ export class InputAndUI {
   private readonly settings: GameSettings;
   private readonly callbacks: UICallbacks;
 
-  // Strict pointerId isolation between bottom-left analog joystick & viewport camera look
+  // Strict pointerId isolation between bottom-left analog joystick, bottom-right Run button & viewport look
   private joystickPointerId: number | null = null;
   private joystickCenterX = 0;
   private joystickCenterY = 0;
@@ -45,6 +43,11 @@ export class InputAndUI {
   private joyX = 0;
   private joyY = 0;
   private joyMag = 0;
+
+  private runPointerId: number | null = null;
+  private runButtonHeld = false;
+  private runLastX = 0;
+  private runLastY = 0;
 
   private readonly lookPointers = new Map<
     number,
@@ -55,6 +58,7 @@ export class InputAndUI {
 
   private readonly joystickBase: HTMLElement;
   private readonly joystickKnob: HTMLElement;
+  private readonly runBtn: HTMLButtonElement;
   private readonly settingsBtn: HTMLButtonElement;
   private readonly sitActionBtn: HTMLButtonElement;
   private readonly sitActionLabel: HTMLElement;
@@ -88,6 +92,7 @@ export class InputAndUI {
 
     this.joystickBase = document.getElementById('joystick-base') as HTMLElement;
     this.joystickKnob = document.getElementById('joystick-knob') as HTMLElement;
+    this.runBtn = document.getElementById('btn-run') as HTMLButtonElement;
     this.settingsBtn = document.getElementById('btn-settings') as HTMLButtonElement;
     this.sitActionBtn = document.getElementById('btn-sit-action') as HTMLButtonElement;
     this.sitActionLabel = document.getElementById('sit-action-label') as HTMLElement;
@@ -108,6 +113,7 @@ export class InputAndUI {
     this.volumeLabel = document.getElementById('label-volume-value') as HTMLElement;
 
     this.setupAnalogJoystick();
+    this.setupRunButton();
     this.setupViewportMultiTouchLook(viewportEl);
     this.setupKeyboardSupport();
     this.setupSettingsModal();
@@ -216,7 +222,6 @@ export class InputAndUI {
       this.joyMag = normMag;
 
       this.joystickKnob.style.transform = `translate3d(${clampedX.toFixed(1)}px, ${clampedY.toFixed(1)}px, 0px)`;
-      base.classList.toggle('sprinting', normMag > SPRINT_THRESHOLD);
       this.recomputeMovementState();
     };
 
@@ -226,7 +231,7 @@ export class InputAndUI {
       this.joyY = 0;
       this.joyMag = 0;
       this.joystickKnob.style.transform = 'translate3d(0px, 0px, 0px)';
-      base.classList.remove('active', 'sprinting');
+      base.classList.remove('active');
       this.recomputeMovementState();
     };
 
@@ -272,10 +277,69 @@ export class InputAndUI {
     base.addEventListener('contextmenu', (e) => e.preventDefault());
   }
 
+  private setupRunButton(): void {
+    const btn = this.runBtn;
+
+    const releaseRun = () => {
+      this.runPointerId = null;
+      this.runButtonHeld = false;
+      btn.classList.remove('active');
+      btn.setAttribute('aria-pressed', 'false');
+      this.recomputeMovementState();
+    };
+
+    btn.addEventListener('pointerdown', (e) => {
+      e.stopPropagation();
+      e.preventDefault();
+      this.notifyInteraction();
+
+      if (this.runPointerId !== null) return;
+      this.runPointerId = e.pointerId;
+      this.runButtonHeld = true;
+      this.runLastX = e.clientX;
+      this.runLastY = e.clientY;
+
+      try {
+        btn.setPointerCapture(e.pointerId);
+      } catch {
+        // Synthetic events gracefully ignore capture
+      }
+
+      btn.classList.add('active');
+      btn.setAttribute('aria-pressed', 'true');
+      this.recomputeMovementState();
+    });
+
+    // Multi-touch ergonomic comfort: dragging finger while holding Run ALSO rotates the camera smoothly!
+    btn.addEventListener('pointermove', (e) => {
+      if (e.pointerId !== this.runPointerId) return;
+      e.stopPropagation();
+      e.preventDefault();
+      const dx = e.clientX - this.runLastX;
+      const dy = e.clientY - this.runLastY;
+      this.runLastX = e.clientX;
+      this.runLastY = e.clientY;
+      if (dx !== 0 || dy !== 0) {
+        this.callbacks.onLookDelta(dx, dy);
+      }
+    });
+
+    const onRunEnd = (e: PointerEvent) => {
+      if (e.pointerId !== this.runPointerId) return;
+      e.stopPropagation();
+      releaseRun();
+    };
+
+    btn.addEventListener('pointerup', onRunEnd);
+    btn.addEventListener('pointercancel', onRunEnd);
+    btn.addEventListener('lostpointercapture', onRunEnd);
+    btn.addEventListener('contextmenu', (e) => e.preventDefault());
+  }
+
   private setupViewportMultiTouchLook(viewportEl: HTMLElement): void {
     viewportEl.addEventListener('pointerdown', (e) => {
-      // Strictly isolate from joystick pointerId
-      if (e.pointerId === this.joystickPointerId) return;
+      // Strictly isolate from joystick & Run button pointerIds
+      if (e.pointerId === this.joystickPointerId || e.pointerId === this.runPointerId) return;
       e.preventDefault();
       this.notifyInteraction();
       try {
@@ -296,7 +360,7 @@ export class InputAndUI {
     });
 
     viewportEl.addEventListener('pointermove', (e) => {
-      if (e.pointerId === this.joystickPointerId) return;
+      if (e.pointerId === this.joystickPointerId || e.pointerId === this.runPointerId) return;
       const prev = this.lookPointers.get(e.pointerId);
       if (!prev) return;
       e.preventDefault();
@@ -354,7 +418,13 @@ export class InputAndUI {
       this.joyY = 0;
       this.joyMag = 0;
       this.joystickKnob.style.transform = 'translate3d(0px, 0px, 0px)';
-      this.joystickBase.classList.remove('active', 'sprinting');
+      this.joystickBase.classList.remove('active');
+
+      this.runPointerId = null;
+      this.runButtonHeld = false;
+      this.runBtn.classList.remove('active');
+      this.runBtn.setAttribute('aria-pressed', 'false');
+
       this.lookPointers.clear();
       this.keyState.clear();
       this.lastPinchDist = null;
@@ -405,18 +475,20 @@ export class InputAndUI {
       (this.keyState.has('KeyD') || this.keyState.has('ArrowRight') ? 1 : 0) -
       (this.keyState.has('KeyA') || this.keyState.has('ArrowLeft') ? 1 : 0);
     const keyShift = this.keyState.has('ShiftLeft') || this.keyState.has('ShiftRight');
+    const wantsRun = this.runButtonHeld || keyShift;
 
     if (this.joyMag > 0.08) {
       this.movementState.moveX = this.joyX;
       this.movementState.moveY = this.joyY;
       this.movementState.magnitude = this.joyMag;
-      this.movementState.sprint = this.joyMag > SPRINT_THRESHOLD || keyShift;
+      // Joystick NEVER auto-sprints: running requires explicitly holding Run button or Shift!
+      this.movementState.sprint = wantsRun;
     } else if (keyX !== 0 || keyY !== 0) {
       const len = Math.hypot(keyX, keyY);
       this.movementState.moveX = keyX / len;
       this.movementState.moveY = keyY / len;
-      this.movementState.magnitude = keyShift ? 1.0 : 0.65;
-      this.movementState.sprint = keyShift;
+      this.movementState.magnitude = 1.0;
+      this.movementState.sprint = wantsRun;
     } else {
       this.movementState.moveX = 0;
       this.movementState.moveY = 0;

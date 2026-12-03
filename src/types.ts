@@ -8,7 +8,7 @@ export type WeatherMode = 'auto' | 'live' | WeatherPreset;
 
 export type QualityPreset = 'low' | 'medium' | 'high' | 'ultra';
 
-export type SurfaceType = 'wood' | 'pavement' | 'sand' | 'grass';
+export type SurfaceType = 'sand' | 'wood' | 'concrete' | 'asphalt' | 'grass';
 
 export interface InteractiveSeat {
   id: string;
@@ -37,5 +37,5 @@ export interface MovementInputState {
   moveX: number; // -1 (left) .. +1 (right)
   moveY: number; // -1 (backward) .. +1 (forward)
   magnitude: number; // 0..1 analog intensity
-  sprint: boolean; // outer ring auto-sprint or Shift key
+  sprint: boolean; // dedicated bottom-right Run button or Shift key ONLY
 }
