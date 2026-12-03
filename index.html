@@ -1,0 +1,324 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover"
+    />
+    <meta name="theme-color" content="#0c1824" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta
+      name="description"
+      content="Peaceful, realistic solo-exploration 3D open-world coastal town, residential neighbourhood, and waterfront promenade built with Three.js."
+    />
+    <title>Coastal Haven — 3D Open-World Solo Exploration</title>
+    <link
+      rel="icon"
+      type="image/svg+xml"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='16' cy='16' r='15' fill='%2310263a'/%3E%3Ccircle cx='19' cy='11' r='4.5' fill='%23f5b963'/%3E%3Cpath d='M3 21c4-2.5 8 2.5 13 0s9-2.5 13 0v5a14 14 0 0 1-26 0z' fill='%232e86ab'/%3E%3C/svg%3E"
+    />
+    <link rel="stylesheet" href="/src/style.css" />
+  </head>
+  <body>
+    <main id="app" aria-label="3D Coastal World Viewport"></main>
+
+    <!-- UI Element 1: Sleek Glassmorphic Bottom Movement Button Pad -->
+    <nav id="movement-pad" aria-label="Movement Controls">
+      <div class="dpad-grid">
+        <button
+          id="btn-forward"
+          class="move-btn move-up"
+          type="button"
+          aria-label="Move Forward"
+        >
+          <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
+            <path
+              d="M6.5 14.5L12 9l5.5 5.5"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2.2"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            />
+          </svg>
+        </button>
+
+        <button
+          id="btn-left"
+          class="move-btn move-left"
+          type="button"
+          aria-label="Move Left"
+        >
+          <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
+            <path
+              d="M14.5 6.5L9 12l5.5 5.5"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2.2"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            />
+          </svg>
+        </button>
+
+        <button
+          id="btn-sprint"
+          class="move-btn move-sprint"
+          type="button"
+          aria-label="Toggle Sprint"
+          aria-pressed="false"
+        >
+          <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
+            <path
+              d="M13 4L7 13h4.5l-1 7L17 11h-4.5L13 4z"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+              stroke-linejoin="round"
+            />
+          </svg>
+        </button>
+
+        <button
+          id="btn-right"
+          class="move-btn move-right"
+          type="button"
+          aria-label="Move Right"
+        >
+          <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
+            <path
+              d="M9.5 6.5L15 12l-5.5 5.5"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2.2"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            />
+          </svg>
+        </button>
+
+        <button
+          id="btn-backward"
+          class="move-btn move-down"
+          type="button"
+          aria-label="Move Backward"
+        >
+          <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
+            <path
+              d="M6.5 9.5L12 15l5.5-5.5"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2.2"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            />
+          </svg>
+        </button>
+      </div>
+    </nav>
+
+    <!-- UI Element 2: Single Minimalist Settings Gear Button -->
+    <button
+      id="btn-settings"
+      class="settings-trigger"
+      type="button"
+      aria-label="Open Settings"
+      aria-haspopup="dialog"
+      aria-expanded="false"
+    >
+      <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
+        <path
+          d="M12 15.2a3.2 3.2 0 1 0 0-6.4 3.2 3.2 0 0 0 0 6.4z"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="1.9"
+        />
+        <path
+          d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.08a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.08a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.08a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="1.8"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+        />
+      </svg>
+    </button>
+
+    <!-- Sleek Glassmorphic Settings Modal (Hidden until Gear Icon Tapped) -->
+    <div id="settings-backdrop" class="modal-backdrop" hidden>
+      <section
+        id="settings-modal"
+        class="settings-modal"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="settings-title"
+      >
+        <header class="modal-header">
+          <h1 id="settings-title" class="modal-title">World Settings</h1>
+          <button
+            id="btn-close-settings"
+            class="modal-close"
+            type="button"
+            aria-label="Close Settings"
+          >
+            <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
+              <path
+                d="M6 6l12 12M18 6L6 18"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2"
+                stroke-linecap="round"
+              />
+            </svg>
+          </button>
+        </header>
+
+        <div class="modal-body">
+          <!-- Camera View Selector -->
+          <div class="setting-group">
+            <span class="setting-label">Camera View</span>
+            <div class="segmented-control" role="group" aria-label="Camera View">
+              <button
+                id="cam-first"
+                class="seg-btn"
+                type="button"
+                data-camera="first"
+              >
+                1st Person
+              </button>
+              <button
+                id="cam-third"
+                class="seg-btn active"
+                type="button"
+                data-camera="third"
+              >
+                3rd Person
+              </button>
+              <button
+                id="cam-orbit"
+                class="seg-btn"
+                type="button"
+                data-camera="orbit"
+              >
+                360° View
+              </button>
+            </div>
+          </div>
+
+          <!-- Weather Mode Selector -->
+          <div class="setting-group">
+            <div class="setting-row-header">
+              <span class="setting-label">Weather</span>
+              <span id="weather-status-badge" class="setting-meta">Dynamic Cycle</span>
+            </div>
+            <div class="segmented-control two-col" role="group" aria-label="Weather Mode">
+              <button
+                id="weather-mode-auto"
+                class="seg-btn active"
+                type="button"
+                data-weather="auto"
+              >
+                Dynamic Real Cycle
+              </button>
+              <button
+                id="weather-mode-live"
+                class="seg-btn"
+                type="button"
+                data-weather="live"
+              >
+                Live Local Weather
+              </button>
+            </div>
+            <div class="preset-chips" role="group" aria-label="Manual Weather Presets">
+              <button id="weather-clear" class="chip-btn" type="button" data-weather="clear">
+                Clear
+              </button>
+              <button id="weather-cloudy" class="chip-btn" type="button" data-weather="cloudy">
+                Cloudy
+              </button>
+              <button id="weather-fog" class="chip-btn" type="button" data-weather="fog">
+                Fog
+              </button>
+              <button id="weather-rain" class="chip-btn" type="button" data-weather="rain">
+                Rain
+              </button>
+              <button
+                id="weather-thunderstorm"
+                class="chip-btn"
+                type="button"
+                data-weather="thunderstorm"
+              >
+                Thunderstorm
+              </button>
+            </div>
+          </div>
+
+          <!-- Time of Day -->
+          <div class="setting-group">
+            <div class="setting-row">
+              <label for="toggle-auto-time" class="setting-label">Auto Day/Night Cycle</label>
+              <input id="toggle-auto-time" class="ios-switch" type="checkbox" checked />
+            </div>
+
+            <div class="slider-block">
+              <div class="setting-row-header">
+                <label for="slider-time" class="setting-sublabel">Time of Day</label>
+                <span id="label-time-value" class="setting-meta">16:45</span>
+              </div>
+              <input
+                id="slider-time"
+                class="range-slider"
+                type="range"
+                min="0"
+                max="24"
+                step="0.05"
+                value="16.75"
+              />
+            </div>
+
+            <div class="slider-block">
+              <div class="setting-row-header">
+                <label for="slider-cycle-speed" class="setting-sublabel">Cycle Speed</label>
+                <span id="label-speed-value" class="setting-meta">1.0×</span>
+              </div>
+              <input
+                id="slider-cycle-speed"
+                class="range-slider"
+                type="range"
+                min="0.2"
+                max="5"
+                step="0.2"
+                value="1.0"
+              />
+            </div>
+          </div>
+
+          <!-- Graphics & Audio -->
+          <div class="setting-group">
+            <span class="setting-label">Graphics Quality</span>
+            <div class="segmented-control" role="group" aria-label="Graphics Quality">
+              <button id="quality-low" class="seg-btn" type="button" data-quality="low">
+                Low
+              </button>
+              <button id="quality-high" class="seg-btn active" type="button" data-quality="high">
+                High
+              </button>
+              <button id="quality-ultra" class="seg-btn" type="button" data-quality="ultra">
+                Ultra
+              </button>
+            </div>
+
+            <div class="setting-row audio-row">
+              <label for="toggle-audio" class="setting-label">Ambient Sound</label>
+              <input id="toggle-audio" class="ios-switch" type="checkbox" checked />
+            </div>
+          </div>
+        </div>
+      </section>
+    </div>
+
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
